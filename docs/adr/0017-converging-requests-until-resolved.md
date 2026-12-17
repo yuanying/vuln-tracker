@@ -1,0 +1,206 @@
+# 0017. vuln-responder への依頼を、解決するまで見直し続ける（収束）
+
+- Date: 2026-12-17
+- Status: Accepted（ADR 0009・0011 の「同じ組で 2 度は頼まない」「初めて見てから 7 日の内だけ」を覆す）
+
+## Context
+
+v0.5.2 の集計役は、依頼を「一度頼んだら二度と頼まない」形で持っていた（ADR 0009・0011）。
+
+- Task が `completed`・`canceled` で終わると、返事の中身によらず、送った発見を「頼んだ組」に入れ、二度と頼まない
+- 失敗は 10・20・40・80 分後に送り直し、5 回目の失敗でも「頼んだ組」に入れる
+- 版上げでないきっかけ（`triage`）は、初めて見てから 7 日の内だけ頼む
+
+2026-12-17 の本番では、Critical 12 件のうち 7 件（Longhorn の 5 イメージ、MetalLB の 2 イメージ）が、
+vuln-responder が PR を出せないまま `completed` で終わり、「頼んだ組」に入って止まっていた。
+理由は、版を書いているのが vuln-responder の書けないファイル（Longhorn の更新スクリプト）だった、
+PR を出したが開いたまま、VEX の PR はマージされたが本体は直っていない、などである。
+集計役は「頼んだ」ことしか覚えておらず、「その後どうなったか」を見ないので、誰も次の一手を打たなかった。
+
+ユーザーの要求は「色々な箇所でエラーが起きても最終的には解決するように収束してほしい」である（タスクのゴール 10、契約 H）。
+進み具合を持つのは集計役だけにし、github-writer や vuln-responder のメモリ上の待ちが消えても、
+集計役の次の一巡で取り戻せることを要件にする。
+
+## Decision
+
+### 状態から毎回決める（level-triggered）
+
+「頼んだ組」をやめる。集計役は巡回ごとに、**いまの発見と前回の依頼の記録** から、発見ごとに「誰の番か」と、
+target ごとに「いま頼むか」を決め直す。記録は「二度と頼まない」印ではなく、前回いつ何を頼み、何が返ったかである。
+
+状態の ConfigMap（ADR 0006）の依頼の記録（target ごと）に持つもの:
+
+| 項目 | 中身 |
+|---|---|
+| 送った発見 | 前回の依頼に入れた発見の鍵（下記） |
+| branch | 前回の依頼で渡した branch の名前と、その世代 |
+| 返事 | 返事の塊の `outcome`・`turn`・`reason`・`pr`・`renovate-branch` と、読んだ時刻 |
+| 失敗 | 続けて失敗した回数と、次に試す時刻 |
+| context・Task | 今までどおり（ADR 0009） |
+
+発見ごとに「誰の番か」と、その番になった時刻も、状態に持つ（再起動しても「いつから」を失わない）。
+
+### 発見の鍵
+
+`<image>|<脆弱性>|<パッケージ>|<動いている版の digest>|<Trivy の修正版>|<直った版の候補の digest>`。
+前回送った鍵に今の鍵が無いことが「状況が変わった」の意味である。次のどれでも鍵が変わる。
+
+- 本番で動く版が変わった（digest）
+- 新しい修正版が出た（Trivy の修正版、上流やリリースの直った版の候補の digest）
+- 新しい発見が出た、または、人の番などで前回送らなかった発見が vuln-responder の番に戻った
+
+返事の PR を発見に結び付ける（ADR 0014）ときは、今までどおり先頭の 3 つだけを読む。
+
+### 解決の定義
+
+次のどちらかなら解決とし、もう頼まない。
+
+- 本番で動く image の新しいスキャン（VulnerabilityReport）にその発見が無い
+- その発見に当たる VEX の status が `not_affected` か `fixed`
+
+古い image が止まっただけで、同じ名前の新しい image のスキャンがまだ無いときは、解決にしない（下の `unknown`）。
+
+### 誰の番か
+
+追う発見は `--responder-severities`（既定 `CRITICAL`）の重大度のものである。それ以外は `none`。
+上から順に、最初に当てはまるもので決める。
+
+| 順 | 条件 | 誰の番 | 頼むか |
+|---|---|---|---|
+| 1 | VEX の status が `not_affected`・`fixed` | `none`（解決） | 頼まない |
+| 2 | 段階が `pending`（候補がまだスキャンされていない） | `unknown` | 頼まない |
+| 3 | 段階が `in-git`（版上げはマージ済み） | `user`（本番への apply 待ち） | 頼まない |
+| 4 | 段階が `fixed-in-main` | `automation`（リリース待ち。ADR 0012） | 頼まない |
+| 5 | その target の branch に開いている PR がある、または発見に結び付いた開いている PR（ソース側・マニフェスト側・VEX、ADR 0014）がある | `user`（レビュー待ち） | 頼まない |
+| 6 | VEX があり、見直す期限（`review-by`）の前（`upstream`・`in-progress`・`investigating`） | `upstream` | 頼まない |
+| 7 | 修正版が無く、段階が `unfixed`・`unscannable` | `upstream`（修正版待ち） | 頼まない |
+| 8 | `mode` が `vex-only` で、段階が `fixed-in-release` | `user`（版上げ待ち） | 頼まない |
+| 9 | 以下、vuln-responder が答える発見 | 下の表 | 下の表 |
+
+順 9 の発見は、target の次の依頼にすべて入れる（ADR 0009 と同じく、target の全体を見せる）。
+そのうち 1 つでも「頼む」なら、その target に頼む。
+
+| 前回の記録 | 誰の番 | 頼むか |
+|---|---|---|
+| Task が走っている | `responder`（依頼中） | 待つ |
+| 記録が無い・まだ送っていない | `responder` | 頼む |
+| 前回送った鍵に今の鍵が無い | `responder`（状況が変わった） | 頼む |
+| 失敗が続いている | `responder` | 次に試す時刻になったら頼む |
+| VEX の見直す期限が、前回送った後に過ぎた | `responder` | 頼む |
+| `outcome: pr` で、その PR がマージ済みか閉じた（まだ直っていない） | `responder` | 頼む |
+| `outcome: pr` で、その PR が開いている・まだ読めていない | `user` | 頼まない |
+| `outcome: renovate-kicked` で、`renovate-branch` の PR が開いている | `user` | 頼まない |
+| `outcome: renovate-kicked` で、まだ PR が出ていない（1 日の内） | `automation` | 頼まない |
+| `outcome: renovate-kicked` で、1 日たっても PR が出ない | `responder` | 頼む（失敗と同じ扱い） |
+| `outcome: waiting` | 返事の `turn`（無ければ `user`） | 見直しまで頼まない |
+| `outcome: not-needed`（PR なし） | `user` | 見直しまで頼まない |
+| v0.5 までの記録（返事の塊が無い） | `user` | 見直しまで頼まない |
+
+- **見直し**: 前回の依頼から `--responder-review-interval`（既定 7 日）たてば、変化が無くても頼み直す
+- `not-needed` で VEX の PR を出したときは、係は `pr` を返す（契約 H）。PR なしの `not-needed` は解決にしない。解決は上の定義だけである
+- 同時に走らせる依頼は 1 件、巡回は `--responder-poll-interval`（既定 1 分）のまま（ADR 0009）。頼む target は名前の順に選ぶ
+- 頼む判断は、リポジトリとレジストリを 1 回読み終えた後に限る。読む前は PR が見えず、開いた PR のある target に頼んでしまうからである
+
+### 失敗の扱い
+
+失敗は次のとおり。**上限は無く**、あきらめない。
+
+- 送れない（通信・認証・JSON-RPC のエラー、503 を含む）、Task が `failed`・`rejected`、`--responder-task-timeout` を過ぎた、
+  vuln-responder が Task を知らない
+- 返事に契約 H の塊が無い、`outcome` が分からない、`outcome: pr` なのに PR の URL が無い、`outcome: renovate-kicked` なのに branch が無い
+- `outcome: failed`
+
+待つ時間は 10 分から倍にし、`--responder-max-backoff`（既定 1 日）で止める（10・20・40・80・160・320・640・1280 分、以後 1 日）。
+返事の塊を読めたら、失敗の回数を 0 に戻す。`canceled` は返事として読み、塊が無ければ失敗にする。
+
+### branch
+
+契約 H のとおり、target から branch の名前を決め、依頼の text と data（キー `branch`）の両方で渡す。
+
+| target | branch |
+|---|---|
+| ソースのリポジトリ `<owner>/<repo>` | `vuln-responder/src-<owner>-<repo>` |
+| イメージ | `vuln-responder/img-<image の / と . と : を - にしたもの>` |
+
+- 世代 2 以降は末尾に `-2`・`-3`… を付ける。世代は依頼の記録に持つ
+- 頼む直前に、その branch の PR を、ソースのリポジトリ（source のとき）と、`--fleet-infra`・`--manifests` のリポジトリで読む
+  （`GET /repos/{repo}/pulls?state=all&head=<owner>:<branch>`）。開いた PR があれば頼まない。
+  開いたものが無く、マージ済みか閉じた PR があれば世代を 1 つ上げ、上げた名前でもう一度読む（20 世代まで）
+- 読めなければ、その巡回では頼まない（`vuln_tracker_sync_errors_total{target="pull-requests"}` に数える）
+- 開いた PR は、巡回ごとの判断（順 5）でも、`--git-interval` ごとに読む開いた PR の一覧（ADR 0014）の head の branch から見つける。
+  頼む直前の読みは、その一覧の後に開いた PR と、マージ済み・閉じた PR を見るためである
+
+### 返事
+
+返事の text の末尾の、契約 H の塊（`vuln-triage-result/v1` の行の後、`key: value` を 1 行 1 つ、空行まで）を読む。
+複数あれば最後のものを使う。未知のキー・知らない `turn` の値は無視する。`pr` が塊に無ければ、返事の text の最初の PR の URL を使う。
+記録の `summary` は今までどおり返事の先頭の 1 行である。
+
+### 見せ方
+
+- JSON の API（ADR 0015）の各発見に `turn`（`who`・`reason`・`since`）を足す
+- メトリクス（ADR 0005）に `vuln_tracker_finding_turn`・`vuln_tracker_finding_turn_since_timestamp_seconds`・
+  `vuln_tracker_reconcile_timestamp_seconds`・`vuln_tracker_scan_success_timestamp_seconds` を足す
+  - 発見ごとの系列は `image`・`vulnerability_id`・`package` ごとに 1 つ。同じ名前の image の版が 2 つ動いていて番が違うときは、
+    `responder`・`automation`・`unknown`・`user`・`upstream` の順に先のものを出す（アラートが見たいのは機械の番だからである）
+  - 「その番になった時刻」は、同じ `who` が続く限り変わらない
+  - 一巡の時刻は、リポジトリとレジストリを読み終えた後の評価で、追う発見すべての番を決め終えた時刻である（1 分ごと）
+- 本番から消えた発見で、同じ名前の image がどれも動いていないもの（版が替わり、新しい版のスキャンがまだ無い）は、
+  `unknown` として 1 日だけ残す。同じ名前の image のスキャンが出て、そこに無ければ解決として消す。1 日たっても出なければ消す
+  （ワークロードそのものを消した場合）
+- 週次ダイジェスト（ADR 0006）に「誰の番か」の節を足し、追う発見の番と理由を並べる。依頼の節の要約は、返事の塊があれば `outcome` と `reason` にする
+- `vuln_tracker_responder_request_info` は残す。意味は変えない（target ごとの最後の依頼の Task の状態）。返事の塊が読めず失敗にしたときも、
+  `state` は Task の状態（`completed` など）のままなので、失敗かどうかは `vuln_tracker_finding_turn` の理由かダイジェストで見る
+
+### フラグ
+
+| フラグ | 既定 | 意味 |
+|---|---|---|
+| `--responder-severities` | `CRITICAL` | 解決まで追い、頼む重大度 |
+| `--responder-review-interval` | `168h` | 変化が無くても頼み直すまでの時間 |
+| `--responder-max-backoff` | `24h` | 失敗の後に待つ時間の上限 |
+| `--responder-new-within` | （効かない） | 受け付けるが使わない。古い Deployment の引数で起動に失敗しないため |
+
+Renovate の PR を待つ 1 日と、消えた発見を `unknown` に残す 1 日は、定数にした。変える理由が今のところ無いからである。
+
+### 移行
+
+- v0.5 の状態はそのまま読める。足した項目はどれも省略できる
+- v0.5 の「頼んだ組」は、次の依頼を送るまで「前回送った発見」として読む。発見の先頭の 3 つ（`<image>|<脆弱性>|<パッケージ>`）が
+  一致すれば、版によらず送ったものとみなす。返事の塊が無いので、`user` の番として、前回から 7 日たったら頼み直す。
+  本番の止まっていた 7 件は 11 月の依頼なので、v0.6 にした直後の巡回から順に頼み直される
+- 次の依頼を送ったら、その target の「頼んだ組」は消す
+
+### GitHub の rate limit の見積もり（ADR 0014 に足す分）
+
+| 読むもの | いつ | 1 時間 |
+|---|---|---|
+| 頼む直前の branch の PR | 頼む 1 回ごとに、リポジトリ 2〜3 つ × 世代（ふつう 1） | 下記 |
+
+頼む回数は、target が 20 として、見直しで 1 target に 7 日に 1 回、失敗が続けば 1 target に 1 時間に数回（10・20・40 分…）である。
+最悪でも、全 target が失敗の初めの間隔で回り続ける場合で、巡回 1 分ごとに 1 件 × 3 回 = 1 時間に 180 回である。
+ADR 0014 の 273 回と合わせて **450 回以下**、installation の上限（1 時間 5,000 回）の 1 割に収まる。ふだんは 1 時間に数回しか増えない。
+
+## Consequences
+
+- 一度頼んで終わった発見も、状況が変われば、変わらなくても 7 日ごとに頼み直される。vuln-responder が同じ判断を返し続けても、
+  その頼み直しは 1 target につき 7 日に 1 回である
+- 失敗し続ける target は、1 日に 1 回は頼み直される。vuln-responder が止まっていても、戻れば集計役の次の一巡で取り戻す
+- branch の名前が target で決まるので、context を失っても同じ branch に積まれ、PR が二重にできない。マージ済み・閉じた PR の branch には積まない
+- 初めて見てから 7 日を過ぎた Critical も頼む。導入時からあった発見（初めて見た時刻が 0）も頼む
+- 誰の番かの判断は、PR の結び付け（ADR 0014）と VEX の当て方（ADR 0004）に頼る。PR に名前や ID を書かない直し方は結び付かず、
+  `responder` の番に見えて頼み直されることがある。vuln-responder の側で同じ branch の PR を開いていれば、順 5 で止まる
+- 本番の image が替わってから新しい版のスキャンが 1 日出ないと、その発見は番の系列から消える。Trivy Operator が止まった場合は、
+  集計役の側では検知できず、Trivy Operator の側の監視に任せる
+- メトリクスの名前は契約 H で固定である。変えるときは fleet-infra の PrometheusRule と同時に直す
+
+## 関連 ADR
+
+- [[0004-applying-openvex-annotations]]
+- [[0005-metrics-contract]]
+- [[0006-weekly-digest-and-durable-state]]
+- [[0009-requesting-triage-from-vuln-responder]]
+- [[0011-requesting-version-bumps-when-a-stage-advances]]
+- [[0012-releasing-vuln-responder-fixes-on-merge]]
+- [[0014-two-axes-of-remediation-and-linked-pull-requests]]
+- [[0015-json-api-contract]]
