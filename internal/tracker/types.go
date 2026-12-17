@@ -101,6 +101,28 @@ type Finding struct {
 	FirstSeen int64
 	// Pipeline is where the fix stands on its two axes (ADR 0014).
 	Pipeline Pipeline
+	// Turn is whose move the finding waits for (ADR 0017). Who is WhoNone
+	// for a severity that is not followed.
+	Turn Turn
+}
+
+// Turn is whose move a finding waits for, why, and since when (ADR 0017).
+type Turn struct {
+	// Who is one of WhoResponder, WhoUser, WhoUpstream, WhoAutomation,
+	// WhoUnknown and WhoNone.
+	Who    string
+	Reason string
+	// Since is when Who last changed; zero if not known.
+	Since time.Time
+}
+
+// FindingTurn is the turn of one image × vulnerability × package, over the
+// running versions of the image (ADR 0017).
+type FindingTurn struct {
+	Image           string
+	VulnerabilityID string
+	Package         string
+	Turn
 }
 
 // Pipeline is a finding's two axes and the pull requests linked to them
@@ -163,6 +185,10 @@ type Snapshot struct {
 	// CoverageGaps are the sources vuln-responder cannot fix (ADR 0016);
 	// none when the check is off.
 	CoverageGaps []CoverageGap
+	// Turns are the followed findings that are not resolved, by image ×
+	// vulnerability × package, with those gone from production that no
+	// scan says are fixed yet (ADR 0017).
+	Turns []FindingTurn
 }
 
 // RepoIndex is the image versions one manifest repository names.

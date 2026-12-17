@@ -1,7 +1,7 @@
-// Package responder asks vuln-responder, an agent of fraction-agents, to
-// triage the new fixable Critical findings nobody has annotated, and to bump
-// the versions of those a new version fixes, one target at a time, over A2A
-// 1.0 (ADR 0009, ADR 0011).
+// Package responder asks vuln-responder, an agent of fraction-agents, about
+// the Critical findings that are its to answer for, one target at a time,
+// over A2A 1.0, and reads the result block of its answers (ADR 0009, ADR
+// 0011, ADR 0017).
 package responder
 
 import (
@@ -81,27 +81,40 @@ type Finding struct {
 	Workloads   []Workload `json:"workloads"`
 }
 
-// Key is what is remembered as asked, always "<image>|<vulnerability>|
-// <package>" and one more part. A triage's key carries the digest, so a new
-// version the annotation does not reach is asked about again (ADR 0009). A
-// bump's key carries the stage and no tag or digest, so a finding is asked
-// about once more as its stage reaches a fixed version, and not again for a
-// newer version (ADR 0011).
+// Key says what a finding was asked about: the image, the vulnerability and
+// the package, the running version's digest, the fixed version Trivy names
+// and the digest of the version it is gone from. A key not among those of
+// the last request means the situation changed since: a new finding, a new
+// version running, or a new fixed version, and the target is asked again
+// (ADR 0017).
 func (f Finding) Key() string {
-	k := f.Image + "|" + f.VulnerabilityID + "|" + f.Package
-	switch {
-	case f.Trigger == TriggerBump:
-		k += "|" + f.Stage
-	case f.Digest != "":
-		k += "|" + f.Digest
+	return strings.Join([]string{f.Image, f.VulnerabilityID, f.Package, f.Digest, f.FixedVersion, f.FixedInDigest}, "|")
+}
+
+// BranchName is the branch vuln-responder is to work on for a target (契約 H,
+// ADR 0017): vuln-responder/src-<owner>-<repo> for a source repository,
+// vuln-responder/img-<image> for an image, with "/", "." and ":" turned into
+// "-". A generation past the first adds "-<generation>": a branch whose pull
+// request was merged or closed is not pushed to again.
+func BranchName(t Target, generation int) string {
+	var b string
+	if t.Type == "source" {
+		b = "vuln-responder/src-" + strings.ReplaceAll(t.Repository, "/", "-")
+	} else {
+		b = "vuln-responder/img-" + strings.NewReplacer("/", "-", ".", "-", ":", "-").Replace(t.Image)
 	}
-	return k
+	if generation > 1 {
+		b += fmt.Sprintf("-%d", generation)
+	}
+	return b
 }
 
 // Wanted is a target with the findings to ask about.
 type Wanted struct {
 	Target   Target
 	Findings []Finding
+	// Branch is what BranchName gives for the target's generation.
+	Branch string
 }
 
 // PayloadTarget is the target as the data part carries it: the field that
@@ -122,6 +135,8 @@ type Payload struct {
 	// VexFile is the VEX document of the first image; each finding names
 	// its own image.
 	VexFile string `json:"vexFile"`
+	// Branch is the branch to create or push to (契約 H).
+	Branch string `json:"branch"`
 }
 
 func sortFindings(fs []Finding) []Finding {
@@ -142,7 +157,7 @@ func sortFindings(fs []Finding) []Finding {
 // model, and the data part for code.
 func Build(w Wanted, mode, dashboard string) (string, Payload) {
 	findings := sortFindings(w.Findings)
-	p := Payload{Kind: Kind, Mode: mode, Target: PayloadTarget{Type: w.Target.Type}, Findings: findings, Dashboard: dashboard}
+	p := Payload{Kind: Kind, Mode: mode, Target: PayloadTarget{Type: w.Target.Type}, Findings: findings, Dashboard: dashboard, Branch: w.Branch}
 	if w.Target.Type == "source" {
 		p.Target.Repository = &w.Target.Repository
 	} else {
@@ -170,8 +185,11 @@ func Build(w Wanted, mode, dashboard string) (string, Payload) {
 		fmt.Fprintf(&b, "fleet-infra で使っている外のイメージ %s の、Critical の脆弱性について頼みたい。", w.Target.Image)
 	}
 	fmt.Fprintf(&b, "mode: %s\n", mode)
+	if w.Branch != "" {
+		fmt.Fprintf(&b, "branch: %s（PR を出すときは必ずこの名前の branch を作るか、それに積む）\n", w.Branch)
+	}
 	if len(triage) > 0 {
-		b.WriteString("\n修正版のある Critical の脆弱性が新しく見つかった。注釈（VEX）も対応もまだ無い。解析して対応を判断してほしい。\n")
+		b.WriteString("\n修正版のある Critical の脆弱性が、まだ解決していない。注釈（VEX）も、進んでいる対応も無い。解析して対応を判断してほしい。\n")
 		b.WriteString("発見:\n")
 		for _, f := range triage {
 			fmt.Fprintf(&b, "- %s（%s）%s %s → %s。%s:%s（%s）、段階 %s\n",
@@ -200,6 +218,13 @@ func Build(w Wanted, mode, dashboard string) (string, Payload) {
 		fmt.Fprintf(&b, "ダッシュボード: %s\n", dashboard)
 	}
 	b.WriteString("\n返事: 判断の要約を書く。PR を出したら、その URL を書く。判断できなければ PR を出さずに理由を書く。\n")
+	b.WriteString("返事の最後に、次の塊を必ず置く（1 行 1 つ、key: value）。塊が無い返事は失敗として扱い、時間をおいて頼み直す。\n")
+	b.WriteString(ResultHeader + "\n")
+	b.WriteString("outcome: pr | renovate-kicked | waiting | not-needed | failed\n")
+	b.WriteString("turn: user | upstream | automation | responder\n")
+	b.WriteString("pr: <PR の URL>（outcome が pr のとき）\n")
+	b.WriteString("renovate-branch: renovate/<name>（outcome が renovate-kicked のとき）\n")
+	b.WriteString("reason: <1 行>\n")
 	b.WriteString("同じ中身を data の part（kind " + Kind + "）にも付けた。\n")
 	return b.String(), p
 }

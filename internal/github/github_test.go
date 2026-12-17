@@ -78,6 +78,14 @@ func server(t *testing.T, wantToken string) *httptest.Server {
   {"html_url": "https://github.com/yuanying/fleet-infra/pull/8", "title": "Add vuln-tracker", "body": null, "user": {"login": "yuanying"}}
 ]`))
 	}))
+	mux.HandleFunc("GET /repos/yuanying/hshelf/pulls", auth(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("state") != "all" || q.Get("head") != "yuanying:vuln-responder/src-yuanying-hshelf" {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		_, _ = w.Write([]byte(`[{"html_url": "https://github.com/yuanying/hshelf/pull/3", "number": 3, "state": "closed", "merged_at": "2026-10-28T01:02:03Z", "title": "Bump json", "user": {"login": "fraction-vuln-responder[bot]"}, "head": {"ref": "vuln-responder/src-yuanying-hshelf", "sha": "b0b"}}]`))
+	}))
 	mux.HandleFunc("GET /repos/yuanying/natsumi-sshd", auth(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"full_name": "yuanying/natsumi-sshd", "archived": true}`))
 	}))
@@ -192,6 +200,20 @@ func TestOpenPullRequests(t *testing.T) {
 	}
 	if prs[0] != want {
 		t.Errorf("got %+v\nwant %+v", prs[0], want)
+	}
+}
+
+// A branch's pull requests are read whatever their state, so that a merged
+// one moves the branch to its next generation (ADR 0017).
+func TestBranchPullRequests(t *testing.T) {
+	srv := server(t, "")
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	prs, err := c.BranchPullRequests(context.Background(), "yuanying/hshelf", "vuln-responder/src-yuanying-hshelf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prs) != 1 || prs[0].State != StateMerged || prs[0].HeadRef != "vuln-responder/src-yuanying-hshelf" {
+		t.Errorf("got %+v", prs)
 	}
 }
 

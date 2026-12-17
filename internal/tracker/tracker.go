@@ -85,9 +85,13 @@ type Config struct {
 	// run, and how long the scan loop waits when nothing is due. Zero is a
 	// minute.
 	LoopInterval time.Duration
-	// ResponderNewWithin is how recently a finding must have been first
-	// seen to be asked about (ADR 0009).
-	ResponderNewWithin time.Duration
+	// ResponderSeverities are the severities whose findings are followed
+	// to the end and asked about (ADR 0017). Empty is CRITICAL.
+	ResponderSeverities map[string]bool
+	// ResponderReviewInterval is how long an answer stands before the
+	// target is asked again when nothing changed. Zero is
+	// DefaultReviewInterval.
+	ResponderReviewInterval time.Duration
 	// ResponderPollInterval is how often a request is sent or its task
 	// looked at. Zero is LoopInterval.
 	ResponderPollInterval time.Duration
@@ -255,10 +259,25 @@ func (t *Tracker) EvaluateOnce(ctx context.Context) {
 		}
 		t.snapshot.CoverageGaps = CoverageGaps(t.snapshot.Images, t.writable, archived)
 	}
+	// Whose turn every followed finding waits for (ADR 0017): decided
+	// afresh once the repositories and registries have been read.
+	reconciled := t.snapshot.Synced
+	if reconciled {
+		conv := t.convergeLocked(t.snapshot, t.state.Requests, now)
+		for i := range t.snapshot.Findings {
+			t.snapshot.Findings[i].Turn = conv.Turns[i]
+		}
+		followTurns(t.state, &t.snapshot, now)
+	} else {
+		keepTurns(t.state, &t.snapshot, t.severities())
+	}
 	t.hasSnapshot = true
 	t.stateDirty = true
 	save := t.lastSave.IsZero() || now.Sub(t.lastSave) >= stateSaveInterval
 	t.mu.Unlock()
+	if reconciled && t.Metrics != nil {
+		t.Metrics.Reconciled.Set(float64(now.Unix()))
+	}
 
 	if save {
 		t.saveState(ctx)
@@ -684,6 +703,9 @@ func (t *Tracker) ScanOnce(ctx context.Context) bool {
 		t.Metrics.Scans.WithLabelValues(result).Inc()
 		t.Metrics.ScanDuration.Observe(time.Since(start).Seconds())
 	}
+	if t.Metrics != nil && err == nil {
+		t.Metrics.ScanSucceeded.Set(float64(t.now().Unix()))
+	}
 	_, d, _ := strings.Cut(ref, "@")
 	t.mu.Lock()
 	t.scans[d] = ScanResult{At: t.now(), Set: set, Err: err}
@@ -741,6 +763,12 @@ func (t *Tracker) DigestOnce(ctx context.Context) {
 	}
 	report := digest.Build(t.digestItems(t.snapshot), t.state.Digest)
 	report.Requests = digestRequests(t.state.Requests, t.state.Digest.SentAt)
+	for _, ft := range t.snapshot.Turns {
+		if ft.Who == WhoNone {
+			continue
+		}
+		report.Turns = append(report.Turns, digest.Turn{Image: ft.Image, VulnerabilityID: ft.VulnerabilityID, Package: ft.Package, Who: ft.Who, Reason: ft.Reason})
+	}
 	t.mu.Unlock()
 
 	text := digest.Render(report, digest.Options{DashboardURL: t.DashboardURL, VEXBaseURL: t.VEXBaseURL, Responder: t.Responder != nil})

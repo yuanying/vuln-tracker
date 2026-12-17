@@ -16,16 +16,19 @@ import (
 
 const (
 	// BackoffBase is the wait after the first failure; it doubles with
-	// every failure after it.
+	// every failure after it, up to the requester's MaxBackoff (ADR 0017).
 	BackoffBase = 10 * time.Minute
-	// MaxAttempts is the failure in a row at which a set of findings is
-	// given up on.
-	MaxAttempts = 5
+	// DefaultMaxBackoff is the longest wait between failures when
+	// MaxBackoff is not set.
+	DefaultMaxBackoff = 24 * time.Hour
 	// summaryRunes bounds the summary kept for the digest.
 	summaryRunes = 200
 )
 
-// Requester asks vuln-responder about one target at a time (ADR 0009).
+// Requester asks vuln-responder about one target at a time (ADR 0009). What
+// to ask, and when, is decided by the caller from the findings and the
+// records (ADR 0017); the requester sends, follows the task and records how
+// it ended.
 type Requester struct {
 	Client A2A
 	// Mode is the data part's mode: "vex-only" or "fix".
@@ -34,12 +37,16 @@ type Requester struct {
 	DashboardURL string
 	// TaskTimeout is how long a task is waited for.
 	TaskTimeout time.Duration
-	Log         logr.Logger
+	// MaxBackoff bounds the wait after a failure. Zero is
+	// DefaultMaxBackoff.
+	MaxBackoff time.Duration
+	Log        logr.Logger
 }
 
-// terminal says whether a state is final, and whether it counts as done:
-// done findings are not asked about again, failed ones are retried.
-func terminal(st string) (final, done bool) {
+// terminal says whether a state is final, and whether vuln-responder
+// answered: an answer is read for its result block, anything else is a
+// failure.
+func terminal(st string) (final, answered bool) {
 	switch st {
 	case "completed", "canceled":
 		return true, true
@@ -58,10 +65,9 @@ func Running(r state.Request) bool {
 	return !final
 }
 
-// Step does one thing: looks at the running request if there is one, or
-// else sends the first request that is due. It updates records in place and
-// reports whether it changed them.
-func (r *Requester) Step(ctx context.Context, now time.Time, wanted []Wanted, records map[string]state.Request) bool {
+// Busy returns the key of the request that still runs, if any: only one runs
+// at a time.
+func Busy(records map[string]state.Request) (string, bool) {
 	keys := make([]string, 0, len(records))
 	for k := range records {
 		keys = append(keys, k)
@@ -69,37 +75,17 @@ func (r *Requester) Step(ctx context.Context, now time.Time, wanted []Wanted, re
 	sort.Strings(keys)
 	for _, k := range keys {
 		if Running(records[k]) {
-			return r.poll(ctx, now, k, records)
+			return k, true
 		}
 	}
-
-	wanted = slices.Clone(wanted)
-	sort.Slice(wanted, func(i, j int) bool { return wanted[i].Target.Key() < wanted[j].Target.Key() })
-	for _, w := range wanted {
-		k := w.Target.Key()
-		rec := records[k]
-		if rec.NextAttempt > now.Unix() || !hasNew(w.Findings, rec.Asked) {
-			continue
-		}
-		r.send(ctx, now, w, records)
-		return true
-	}
-	return false
+	return "", false
 }
 
-func hasNew(fs []Finding, asked []string) bool {
-	for _, f := range fs {
-		if !slices.Contains(asked, f.Key()) {
-			return true
-		}
-	}
-	return false
-}
-
-func (r *Requester) send(ctx context.Context, now time.Time, w Wanted, records map[string]state.Request) {
+// Send asks about one target and records it in place.
+func (r *Requester) Send(ctx context.Context, now time.Time, w Wanted, records map[string]state.Request) {
 	k := w.Target.Key()
 	rec := records[k]
-	rec.TargetType, rec.Target = w.Target.Type, w.Target.Name()
+	rec.TargetType, rec.Target, rec.Branch = w.Target.Type, w.Target.Name(), w.Branch
 	rec.Sending = nil
 	for _, f := range w.Findings {
 		if !slices.Contains(rec.Sending, f.Key()) {
@@ -107,7 +93,11 @@ func (r *Requester) send(ctx context.Context, now time.Time, w Wanted, records m
 		}
 	}
 	sort.Strings(rec.Sending)
+	// What the records of v0.5 and before remembered as asked is now
+	// replaced by what was sent (ADR 0017).
+	rec.Asked = nil
 	rec.PR, rec.Summary, rec.TaskID = "", "", ""
+	rec.Outcome, rec.Turn, rec.Reason, rec.RenovateBranch, rec.RepliedAt = "", "", "", "", 0
 	rec.SentAt, rec.UpdatedAt = now.Unix(), now.Unix()
 
 	text, data := Build(w, r.Mode, r.DashboardURL)
@@ -121,19 +111,23 @@ func (r *Requester) send(ctx context.Context, now time.Time, w Wanted, records m
 	}
 	if err != nil {
 		r.Log.Error(err, "asking vuln-responder", "target", k)
-		records[k] = fail(rec, now, "error")
+		rec.Reason = Summary([]string{err.Error()})
+		records[k] = r.fail(rec, now, "error")
 		return
 	}
-	r.Log.Info("asked vuln-responder", "target", k, "task", task.ID, "contextId", task.ContextID, "findings", len(rec.Sending))
+	r.Log.Info("asked vuln-responder", "target", k, "task", task.ID, "contextId", task.ContextID, "branch", w.Branch, "findings", len(rec.Sending))
 	rec.TaskID, rec.ContextID, rec.State = task.ID, task.ContextID, task.State
 	records[k] = r.settle(rec, now, task)
 }
 
-func (r *Requester) poll(ctx context.Context, now time.Time, k string, records map[string]state.Request) bool {
+// Poll looks at the running request of key and reports whether its record
+// changed.
+func (r *Requester) Poll(ctx context.Context, now time.Time, k string, records map[string]state.Request) bool {
 	rec := records[k]
 	if r.TaskTimeout > 0 && now.Sub(time.Unix(rec.SentAt, 0)) > r.TaskTimeout {
 		r.Log.Info("gave up waiting for vuln-responder", "target", k, "task", rec.TaskID)
-		records[k] = fail(rec, now, "timeout")
+		rec.Reason = "the task did not end in time"
+		records[k] = r.fail(rec, now, "timeout")
 		return true
 	}
 	task, err := r.Client.Get(ctx, rec.TaskID)
@@ -145,7 +139,8 @@ func (r *Requester) poll(ctx context.Context, now time.Time, k string, records m
 			return false
 		}
 		r.Log.Error(err, "vuln-responder no longer knows the task", "target", k, "task", rec.TaskID)
-		records[k] = fail(rec, now, "error")
+		rec.Reason = Summary([]string{err.Error()})
+		records[k] = r.fail(rec, now, "error")
 		return true
 	}
 	if task.State == rec.State {
@@ -156,48 +151,55 @@ func (r *Requester) poll(ctx context.Context, now time.Time, k string, records m
 	return true
 }
 
-// settle records a task that has ended.
+// settle records a task that has ended: the result block of an answer, or a
+// failure.
 func (r *Requester) settle(rec state.Request, now time.Time, task Task) state.Request {
-	final, done := terminal(task.State)
-	switch {
-	case !final:
-		return rec
-	case done:
-		rec.Asked = union(rec.Asked, rec.Sending)
-		rec.Sending, rec.Attempts, rec.NextAttempt = nil, 0, 0
-		rec.PR, rec.Summary = PullRequestURL(task.Texts), Summary(task.Texts)
-		rec.UpdatedAt = now.Unix()
-		r.Log.Info("vuln-responder finished", "target", rec.TargetType+":"+rec.Target, "state", task.State, "pr", rec.PR)
-		return rec
-	default:
-		r.Log.Info("vuln-responder did not finish", "target", rec.TargetType+":"+rec.Target, "state", task.State, "reply", Summary(task.Texts))
-		return fail(rec, now, task.State)
-	}
-}
-
-// fail records a failure and when to try again, giving the findings up after
-// MaxAttempts.
-func fail(rec state.Request, now time.Time, st string) state.Request {
-	rec.State, rec.UpdatedAt = st, now.Unix()
-	rec.Attempts++
-	if rec.Attempts >= MaxAttempts {
-		rec.Asked = union(rec.Asked, rec.Sending)
-		rec.Sending, rec.Attempts, rec.NextAttempt = nil, 0, 0
+	final, answered := terminal(task.State)
+	if !final {
 		return rec
 	}
-	rec.NextAttempt = now.Add(BackoffBase << (rec.Attempts - 1)).Unix()
+	target := rec.TargetType + ":" + rec.Target
+	rec.Summary, rec.UpdatedAt = Summary(task.Texts), now.Unix()
+	if !answered {
+		r.Log.Info("vuln-responder did not finish", "target", target, "state", task.State, "reply", rec.Summary)
+		rec.Reason = rec.Summary
+		return r.fail(rec, now, task.State)
+	}
+	res, err := ParseResult(task.Texts)
+	if err != nil {
+		r.Log.Info("vuln-responder's reply cannot be read; trying again later", "target", target, "state", task.State, "error", err.Error(), "reply", rec.Summary)
+		rec.Outcome, rec.Reason = OutcomeFailed, err.Error()
+		return r.fail(rec, now, task.State)
+	}
+	rec.Outcome, rec.Turn, rec.Reason, rec.RenovateBranch = res.Outcome, res.Turn, res.Reason, res.RenovateBranch
+	rec.PR, rec.RepliedAt = res.PR, now.Unix()
+	r.Log.Info("vuln-responder answered", "target", target, "state", task.State, "outcome", res.Outcome, "turn", res.Turn, "pr", res.PR, "reason", res.Reason)
+	if res.Outcome == OutcomeFailed {
+		return r.fail(rec, now, task.State)
+	}
+	rec.Attempts, rec.NextAttempt = 0, 0
 	return rec
 }
 
-func union(a, b []string) []string {
-	out := slices.Clone(a)
-	for _, s := range b {
-		if !slices.Contains(out, s) {
-			out = append(out, s)
-		}
+// fail records a failure and when to try again. There is no last attempt:
+// the wait doubles from BackoffBase up to MaxBackoff (ADR 0017).
+func (r *Requester) fail(rec state.Request, now time.Time, st string) state.Request {
+	rec.State, rec.UpdatedAt = st, now.Unix()
+	rec.Attempts++
+	rec.NextAttempt = now.Add(r.backoff(rec.Attempts)).Unix()
+	return rec
+}
+
+func (r *Requester) backoff(attempts int) time.Duration {
+	limit := r.MaxBackoff
+	if limit <= 0 {
+		limit = DefaultMaxBackoff
 	}
-	sort.Strings(out)
-	return out
+	d := BackoffBase
+	for i := 1; i < attempts && d < limit; i++ {
+		d *= 2
+	}
+	return min(d, limit)
 }
 
 var pullRequestRE = regexp.MustCompile(`https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+`)

@@ -38,8 +38,9 @@ type Digest struct {
 	Findings map[string]Entry `json:"findings"`
 }
 
-// Request is what was asked of vuln-responder for one target, and how it went
-// (ADR 0009).
+// Request is what was last asked of vuln-responder for one target, and how
+// it went (ADR 0009, ADR 0017). Nothing in it says "never ask again": what
+// to ask is decided afresh from the findings every time.
 type Request struct {
 	// TargetType is "source" or "image".
 	TargetType string `json:"type"`
@@ -51,16 +52,32 @@ type Request struct {
 	TaskID string `json:"taskId,omitempty"`
 	// State is the task's state, or the tracker's own "error" or "timeout".
 	State string `json:"state,omitempty"`
-	// Asked are the finding keys ("<image>|<vulnerability>|<package>|
-	// <digest or stage>", responder.Finding.Key) already asked about, never
-	// to be asked about again.
+	// Asked are the finding keys records of v0.5 and before kept as asked
+	// for good. They are read as the findings of the last request
+	// ("<image>|<vulnerability>|<package>" and more) until the next one is
+	// sent, which clears them (ADR 0017).
 	Asked []string `json:"asked,omitempty"`
-	// Sending are the finding keys in the last request.
+	// Sending are the finding keys of the last request
+	// (responder.Finding.Key): a finding whose key is not here has changed
+	// since.
 	Sending []string `json:"sending,omitempty"`
+	// Branch is the branch the last request named (契約 H), and Generation
+	// its generation: 0 and 1 are the bare name, 2 and on add "-<n>".
+	Branch     string `json:"branch,omitempty"`
+	Generation int    `json:"generation,omitempty"`
 	// PR is the pull request the reply named, if any.
 	PR string `json:"pr,omitempty"`
 	// Summary is the first line of the reply.
 	Summary string `json:"summary,omitempty"`
+	// Outcome, Turn, Reason and RenovateBranch are the reply's result block
+	// (契約 H). An Outcome of "failed" is also what an unreadable reply is
+	// recorded as. Empty: no answer yet, or a record of v0.5 and before.
+	Outcome        string `json:"outcome,omitempty"`
+	Turn           string `json:"turn,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	RenovateBranch string `json:"renovateBranch,omitempty"`
+	// RepliedAt is when the result block was read, in unix seconds.
+	RepliedAt int64 `json:"repliedAt,omitempty"`
 	// Attempts counts the failures in a row; NextAttempt is when to try
 	// again, in unix seconds.
 	Attempts    int   `json:"attempts,omitempty"`
@@ -69,6 +86,18 @@ type Request struct {
 	// last changed, in unix seconds.
 	SentAt    int64 `json:"sentAt,omitempty"`
 	UpdatedAt int64 `json:"updatedAt,omitempty"`
+}
+
+// Turn is whose move a finding waits for, and since when (ADR 0017).
+type Turn struct {
+	Who    string `json:"w"`
+	Reason string `json:"r,omitempty"`
+	// Since is when Who last changed, in unix seconds.
+	Since int64 `json:"s"`
+	// Gone is when the finding went missing from production with no new
+	// scan of its image to say it is fixed, in unix seconds; 0 while it
+	// is there.
+	Gone int64 `json:"g,omitempty"`
 }
 
 // State is everything kept in the ConfigMap.
@@ -80,11 +109,14 @@ type State struct {
 	Digest      Digest          `json:"digest"`
 	// Requests are keyed by target key.
 	Requests map[string]Request `json:"requests,omitempty"`
+	// Turns are keyed by "<image>|<vulnerability>|<package>", for the
+	// findings whose turn is followed (ADR 0017).
+	Turns map[string]Turn `json:"turns,omitempty"`
 }
 
 // New returns an empty state.
 func New() *State {
-	return &State{Seen: map[string]Seen{}, Digest: Digest{Findings: map[string]Entry{}}, Requests: map[string]Request{}}
+	return &State{Seen: map[string]Seen{}, Digest: Digest{Findings: map[string]Entry{}}, Requests: map[string]Request{}, Turns: map[string]Turn{}}
 }
 
 // Observe records the image × vulnerability keys present in production now,
@@ -158,6 +190,9 @@ func Decode(b []byte) (*State, error) {
 	}
 	if s.Requests == nil {
 		s.Requests = map[string]Request{}
+	}
+	if s.Turns == nil {
+		s.Turns = map[string]Turn{}
 	}
 	return s, nil
 }

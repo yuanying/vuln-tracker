@@ -64,6 +64,15 @@ type Finding struct {
 	VEX              VEX        `json:"vex"`
 	Workloads        []Workload `json:"workloads"`
 	FirstSeenAt      *time.Time `json:"firstSeenAt"`
+	Turn             Turn       `json:"turn"`
+}
+
+// Turn is whose move the finding waits for (契約 H, ADR 0017).
+type Turn struct {
+	// Who is responder, user, upstream, automation, unknown or none.
+	Who    string     `json:"who"`
+	Reason string     `json:"reason"`
+	Since  *time.Time `json:"since"`
 }
 
 // Source is the source side.
@@ -172,6 +181,14 @@ func (s *Server) Response(snap tracker.Snapshot) FindingsResponse {
 		if f.FirstSeen > 0 {
 			t := time.Unix(f.FirstSeen, 0).UTC()
 			item.FirstSeenAt = &t
+		}
+		item.Turn = Turn{Who: f.Turn.Who, Reason: f.Turn.Reason}
+		if item.Turn.Who == "" {
+			item.Turn.Who = tracker.WhoNone
+		}
+		if !f.Turn.Since.IsZero() {
+			t := f.Turn.Since.UTC()
+			item.Turn.Since = &t
 		}
 		out.Findings = append(out.Findings, item)
 	}

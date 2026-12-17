@@ -1,6 +1,8 @@
 package tracker
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,7 +10,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -20,183 +21,264 @@ import (
 
 	"github.com/yuanying/vuln-tracker/internal/annotation"
 	"github.com/yuanying/vuln-tracker/internal/digest"
+	"github.com/yuanying/vuln-tracker/internal/github"
 	"github.com/yuanying/vuln-tracker/internal/imageref"
+	"github.com/yuanying/vuln-tracker/internal/pipeline"
 	"github.com/yuanying/vuln-tracker/internal/responder"
 	"github.com/yuanying/vuln-tracker/internal/stage"
 	"github.com/yuanying/vuln-tracker/internal/state"
 )
 
-// responderSnapshot has one finding of each kind the request rule has to tell
-// apart (ADR 0009).
-func responderSnapshot() Snapshot {
-	hshelf := imageref.Ref{Registry: "ghcr.io", Repository: "yuanying/hshelf", Tag: "1.0.0", Digest: "sha256:aa"}
-	workspace := imageref.Ref{Registry: "ghcr.io", Repository: "yuanying/natsumi-workspace", Tag: "v2", Digest: "sha256:cc"}
-	unknown := imageref.Ref{Registry: "ghcr.io", Repository: "yuanying/nolabel", Tag: "v1", Digest: "sha256:dd"}
-	longhorn := imageref.Ref{Registry: "index.docker.io", Repository: "longhornio/longhorn-engine", Tag: "v1.13.0", Digest: "sha256:ee"}
-	day := int64(24 * 60 * 60)
-	recent := now.Unix() - day
-	crit := func(img imageref.Ref, id string, st stage.Stage, firstSeen int64) Finding {
-		return Finding{Image: img, Vuln: Vuln{ID: id, Package: "json", InstalledVersion: "2.18.0", FixedVersion: "2.19.2", Severity: "CRITICAL"}, Stage: st, Fixable: true, FirstSeen: firstSeen}
-	}
-	annotated := crit(hshelf, "CVE-ANNOTATED", stage.Unfixed, recent)
-	annotated.Annotation = &annotation.Annotation{State: "upstream"}
-	high := crit(hshelf, "CVE-HIGH", stage.Unfixed, recent)
-	high.Vuln.Severity = "HIGH"
-	unfixable := crit(hshelf, "CVE-UNFIXABLE", stage.Unfixed, recent)
-	unfixable.Fixable, unfixable.Vuln.FixedVersion = false, ""
-	return Snapshot{
-		At: now,
-		Findings: []Finding{
-			crit(hshelf, "CVE-1", stage.Unfixed, recent),
-			crit(hshelf, "CVE-PENDING", stage.Pending, now.Unix()-3600),
-			annotated,
-			high,
-			unfixable,
-			crit(hshelf, "CVE-IN-MAIN", stage.FixedInMain, recent),
-			crit(hshelf, "CVE-INSTALLED", stage.Unfixed, 0),
-			crit(hshelf, "CVE-OLD", stage.Unfixed, now.Unix()-8*day),
-			crit(workspace, "CVE-2", stage.Unscannable, recent),
-			crit(unknown, "CVE-3", stage.Unfixed, recent),
-			crit(longhorn, "CVE-4", stage.FixedUpstream, recent),
-		},
-		Images: []ImageView{
-			{Ref: hshelf, SelfBuilt: true, Source: "https://github.com/yuanying/hshelf", Workloads: []Workload{
-				{Namespace: "aphrael", Kind: "ReplicaSet", Name: "aphrael-1", Container: "aphrael"},
-				{Namespace: "aphrael", Kind: "ReplicaSet", Name: "aphrael-1", Container: "aphrael"},
-			}},
-			{Ref: workspace, SelfBuilt: true, Source: "https://github.com/yuanying/natsumi.git"},
-			{Ref: unknown, SelfBuilt: false},
-			{Ref: longhorn, SelfBuilt: false, Source: "https://github.com/longhorn/longhorn-engine"},
-		},
+var (
+	hshelfRef   = imageref.Ref{Registry: "ghcr.io", Repository: "yuanying/hshelf", Tag: "1.0.0", Digest: "sha256:aa"}
+	longhornRef = imageref.Ref{Registry: "index.docker.io", Repository: "longhornio/longhorn-engine", Tag: "v1.13.0", Digest: "sha256:ee"}
+)
+
+const (
+	hshelfKey   = "source:yuanying/hshelf"
+	longhornKey = "image:index.docker.io/longhornio/longhorn-engine"
+)
+
+func critical(img imageref.Ref, id string, st stage.Stage) Finding {
+	return Finding{Image: img, Vuln: Vuln{ID: id, Package: "libexpat1", InstalledVersion: "2.7.1", FixedVersion: "2.7.3", Severity: "CRITICAL"}, Stage: st, Fixable: true}
+}
+
+func responderViews() []ImageView {
+	return []ImageView{
+		{Ref: hshelfRef, SelfBuilt: true, Source: "https://github.com/yuanying/hshelf"},
+		{Ref: longhornRef, Candidates: []CandidateView{
+			{CandidateRef: CandidateRef{Kind: stage.Upstream, Tag: "v1.13.1", Digest: "sha256:e1"}, Result: stage.Scanned},
+		}},
 	}
 }
 
-func TestResponderWanted(t *testing.T) {
-	got := responderWanted(responderSnapshot(), now, 7*24*time.Hour, "vex-only")
-	type summary struct {
-		target string
-		vulns  []string
+func convergeOn(findings []Finding, records map[string]state.Request) convergeInput {
+	tokyo, _ := time.LoadLocation("Asia/Tokyo")
+	if records == nil {
+		records = map[string]state.Request{}
 	}
-	var sums []summary
-	for _, w := range got {
-		s := summary{target: w.Target.Key()}
-		for _, f := range w.Findings {
-			s.vulns = append(s.vulns, f.Image+"|"+f.VulnerabilityID)
-		}
-		sums = append(sums, s)
-	}
-	want := []summary{
-		{"image:ghcr.io/yuanying/nolabel", []string{"ghcr.io/yuanying/nolabel|CVE-3"}},
-		{"image:index.docker.io/longhornio/longhorn-engine", []string{"index.docker.io/longhornio/longhorn-engine|CVE-4"}},
-		{"source:yuanying/hshelf", []string{"ghcr.io/yuanying/hshelf|CVE-1", "ghcr.io/yuanying/hshelf|CVE-PENDING"}},
-		{"source:yuanying/natsumi", []string{"ghcr.io/yuanying/natsumi-workspace|CVE-2"}},
-	}
-	if !reflect.DeepEqual(sums, want) {
-		t.Errorf("wanted:\n got %v\nwant %v", sums, want)
-	}
-
-	f := got[2].Findings[0]
-	wantFinding := responder.Finding{
-		VulnerabilityID: "CVE-1", Severity: "CRITICAL", Package: "json", InstalledVersion: "2.18.0", FixedVersion: "2.19.2",
-		Stage: "unfixed", VexState: "none", Image: "ghcr.io/yuanying/hshelf", Tag: "1.0.0", Digest: "sha256:aa", Trigger: "triage",
-		Workloads: []responder.Workload{{Namespace: "aphrael", Kind: "ReplicaSet", Name: "aphrael-1", Container: "aphrael"}},
-	}
-	if !reflect.DeepEqual(f, wantFinding) {
-		t.Errorf("finding:\n got %+v\nwant %+v", f, wantFinding)
+	return convergeInput{
+		Snapshot:   Snapshot{At: now, Findings: findings, Images: responderViews(), Synced: true},
+		Records:    records,
+		Now:        now,
+		Mode:       "fix",
+		Severities: map[string]bool{"CRITICAL": true},
+		Location:   tokyo,
+		OpenPRs:    map[string][]github.PullRequest{},
+		Replies:    map[string]github.PullRequest{},
 	}
 }
 
-// bumpSnapshot has findings whose stages reached a fixed version, annotated
-// or not, new or old, beside ones that do not ask for a bump (ADR 0011).
-func bumpSnapshot() Snapshot {
-	hshelf := imageref.Ref{Registry: "ghcr.io", Repository: "yuanying/hshelf", Tag: "1.0.0", Digest: "sha256:aa"}
-	longhorn := imageref.Ref{Registry: "index.docker.io", Repository: "longhornio/longhorn-engine", Tag: "v1.13.0", Digest: "sha256:ee"}
-	recent := now.Unix() - 24*60*60
-	crit := func(img imageref.Ref, id string, st stage.Stage, firstSeen int64) Finding {
-		return Finding{Image: img, Vuln: Vuln{ID: id, Package: "json", InstalledVersion: "2.18.0", FixedVersion: "2.19.2", Severity: "CRITICAL"}, Stage: st, Fixable: true, FirstSeen: firstSeen}
+func dueKeys(c convergence) []string {
+	var out []string
+	for _, w := range c.Due {
+		out = append(out, w.Target.Key())
 	}
-	released := crit(hshelf, "CVE-RELEASED", stage.FixedInRelease, 0)
-	released.Annotation = &annotation.Annotation{State: "upstream"}
-	upstream := crit(longhorn, "CVE-UPSTREAM", stage.FixedUpstream, 0)
-	upstream.Annotation = &annotation.Annotation{State: "upstream"}
-	upstream.Fixable, upstream.Vuln.FixedVersion = false, ""
-	high := crit(hshelf, "CVE-HIGH", stage.FixedInRelease, recent)
-	high.Vuln.Severity = "HIGH"
-	annotatedUnfixed := crit(hshelf, "CVE-ANNOTATED", stage.Unfixed, recent)
-	annotatedUnfixed.Annotation = &annotation.Annotation{State: "upstream"}
-	return Snapshot{
-		At: now,
-		Findings: []Finding{
-			released,
-			upstream,
-			high,
-			annotatedUnfixed,
-			crit(hshelf, "CVE-NEW", stage.Unfixed, recent),
-			crit(hshelf, "CVE-IN-MAIN", stage.FixedInMain, recent),
-			crit(hshelf, "CVE-IN-GIT", stage.InGit, recent),
-			crit(longhorn, "CVE-NEW-UPSTREAM", stage.FixedUpstream, recent),
-		},
-		Images: []ImageView{
-			{Ref: hshelf, SelfBuilt: true, Source: "https://github.com/yuanying/hshelf", Candidates: []CandidateView{
-				{CandidateRef: CandidateRef{Kind: stage.Main, Tag: "main", Digest: "sha256:a1"}, Result: stage.Scanned},
-				{CandidateRef: CandidateRef{Kind: stage.Release, Tag: "1.0.1", Digest: "sha256:a2"}, Result: stage.Scanned},
-			}},
-			{Ref: longhorn, Source: "https://github.com/longhorn/longhorn-engine",
-				Candidates: []CandidateView{
-					{CandidateRef: CandidateRef{Kind: stage.Upstream, Tag: "v1.13.1", Digest: "sha256:e1"}, Result: stage.Scanned},
-				},
-				RenovatePRs: []string{"https://github.com/yuanying/fleet-infra/pull/245"},
-			},
-		},
-	}
+	return out
 }
 
-func TestResponderWantedBumps(t *testing.T) {
-	type row struct {
-		target, vuln, trigger, stage, tag, digest string
-		renovate                                  []string
-	}
-	rows := func(ws []responder.Wanted) []row {
-		var out []row
-		for _, w := range ws {
-			for _, f := range w.Findings {
-				out = append(out, row{w.Target.Key(), f.VulnerabilityID, f.Trigger, f.Stage, f.FixedInTag, f.FixedInDigest, f.RenovatePRs})
+// answered is the record of a request that was answered with outcome, for
+// the findings as they are now.
+func answered(target responder.Target, sentAt time.Time, outcome string, findings ...Finding) state.Request {
+	rec := state.Request{TargetType: target.Type, Target: target.Name(), TaskID: "task-1", State: "completed", Outcome: outcome,
+		SentAt: sentAt.Unix(), UpdatedAt: sentAt.Unix(), RepliedAt: sentAt.Unix()}
+	for _, f := range findings {
+		view := ImageView{}
+		for _, v := range responderViews() {
+			if v.Ref == f.Image {
+				view = v
 			}
 		}
-		return out
+		rec.Sending = append(rec.Sending, requestFinding(f, view, "fix").Key())
 	}
-	renovate := []string{"https://github.com/yuanying/fleet-infra/pull/245"}
+	return rec
+}
+
+var (
+	longhornTarget = responder.Target{Type: "image", Image: "index.docker.io/longhornio/longhorn-engine"}
+)
+
+// Whose turn a finding waits for follows from the finding alone before any
+// request (ADR 0017): only what is vuln-responder's to answer is asked.
+func TestConvergeTurnsOfFindings(t *testing.T) {
+	notAffected := critical(hshelfRef, "CVE-NA", stage.Unfixed)
+	notAffected.Annotation = &annotation.Annotation{State: "not-exploitable", Status: "not_affected"}
+	upstreamVEX := critical(hshelfRef, "CVE-VEX", stage.Unfixed)
+	upstreamVEX.Annotation = &annotation.Annotation{State: "upstream", Status: "affected", ReviewBy: "2026-11-30"}
+	unfixable := critical(hshelfRef, "CVE-NOFIX", stage.Unfixed)
+	unfixable.Fixable, unfixable.Vuln.FixedVersion = false, ""
+	withPR := critical(hshelfRef, "CVE-PR", stage.Unfixed)
+	withPR.Pipeline.SourcePRs = []pipeline.PR{{PullRequest: github.PullRequest{URL: "https://github.com/yuanying/hshelf/pull/3", State: github.StateOpen}}}
+	high := critical(hshelfRef, "CVE-HIGH", stage.Unfixed)
+	high.Vuln.Severity = "HIGH"
+
 	tests := []struct {
-		mode string
-		want []row
+		f   Finding
+		who string
 	}{
-		{"fix", []row{
-			{"image:index.docker.io/longhornio/longhorn-engine", "CVE-NEW-UPSTREAM", "bump", "fixed-upstream", "v1.13.1", "sha256:e1", renovate},
-			{"image:index.docker.io/longhornio/longhorn-engine", "CVE-UPSTREAM", "bump", "fixed-upstream", "v1.13.1", "sha256:e1", renovate},
-			{"source:yuanying/hshelf", "CVE-NEW", "triage", "unfixed", "", "", nil},
-			{"source:yuanying/hshelf", "CVE-RELEASED", "bump", "fixed-in-release", "1.0.1", "sha256:a2", nil},
-		}},
-		// vex-only asks what v0.2.0 asked: no bumps.
-		{"vex-only", []row{
-			{"image:index.docker.io/longhornio/longhorn-engine", "CVE-NEW-UPSTREAM", "triage", "fixed-upstream", "", "", renovate},
-			{"source:yuanying/hshelf", "CVE-NEW", "triage", "unfixed", "", "", nil},
-		}},
+		{notAffected, WhoNone},
+		{high, WhoNone},
+		{critical(hshelfRef, "CVE-PENDING", stage.Pending), WhoUnknown},
+		{critical(hshelfRef, "CVE-IN-GIT", stage.InGit), WhoUser},
+		{critical(hshelfRef, "CVE-IN-MAIN", stage.FixedInMain), WhoAutomation},
+		{withPR, WhoUser},
+		{upstreamVEX, WhoUpstream},
+		{unfixable, WhoUpstream},
+		{critical(hshelfRef, "CVE-NEW", stage.Unfixed), WhoResponder},
+		// Old or new: the first-seen time does not matter any more.
+		{critical(longhornRef, "CVE-OLD", stage.FixedUpstream), WhoResponder},
 	}
+	var findings []Finding
 	for _, tc := range tests {
-		t.Run(tc.mode, func(t *testing.T) {
-			got := rows(responderWanted(bumpSnapshot(), now, 7*24*time.Hour, tc.mode))
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("wanted:\n got %v\nwant %v", got, tc.want)
+		findings = append(findings, tc.f)
+	}
+	got := converge(convergeOn(findings, nil))
+	for i, tc := range tests {
+		if got.Turns[i].Who != tc.who {
+			t.Errorf("%s: who = %q (%s), want %q", tc.f.Vuln.ID, got.Turns[i].Who, got.Turns[i].Reason, tc.who)
+		}
+	}
+	// Each target is asked about what is vuln-responder's only.
+	var asked []string
+	for _, w := range got.Due {
+		for _, f := range w.Findings {
+			asked = append(asked, w.Target.Key()+" "+f.VulnerabilityID+" "+f.Trigger)
+		}
+	}
+	want := []string{longhornKey + " CVE-OLD bump", hshelfKey + " CVE-NEW triage"}
+	if strings.Join(asked, ",") != strings.Join(want, ",") {
+		t.Errorf("asked %v, want %v", asked, want)
+	}
+}
+
+// An answer that leaves the finding as it was (waiting: vuln-responder could
+// not open a pull request) stands until the situation changes, or for 7 days
+// (ADR 0017). This is what left Longhorn's Critical findings unasked.
+func TestConvergeWaitingIsAskedAgainWhenTheSituationChanges(t *testing.T) {
+	f := critical(longhornRef, "SUSE-SU-2026:4619-1", stage.FixedUpstream)
+	rec := answered(longhornTarget, now.Add(-24*time.Hour), responder.OutcomeWaiting, f)
+	rec.Turn, rec.Reason = "user", "scripts/update-longhorn.sh は書ける範囲の外"
+
+	in := convergeOn([]Finding{f}, map[string]state.Request{longhornKey: rec})
+	got := converge(in)
+	if len(got.Due) != 0 || got.Turns[0].Who != WhoUser {
+		t.Fatalf("asked again with nothing changed: due %v, turn %+v", dueKeys(got), got.Turns[0])
+	}
+
+	changes := map[string]func(*convergeInput){
+		"a new fixed version upstream": func(in *convergeInput) {
+			in.Snapshot.Images[1].Candidates[0].CandidateRef = CandidateRef{Kind: stage.Upstream, Tag: "v1.13.2", Digest: "sha256:e2"}
+		},
+		"a new version running": func(in *convergeInput) {
+			in.Snapshot.Findings[0].Image.Digest = "sha256:ef"
+			in.Snapshot.Images[1].Ref.Digest = "sha256:ef"
+		},
+		"seven days": func(in *convergeInput) {
+			in.Now = now.Add(6 * 24 * time.Hour)
+		},
+	}
+	for name, change := range changes {
+		t.Run(name, func(t *testing.T) {
+			in := convergeOn([]Finding{f}, map[string]state.Request{longhornKey: rec})
+			change(&in)
+			got := converge(in)
+			if want := []string{longhornKey}; strings.Join(dueKeys(got), ",") != strings.Join(want, ",") || got.Turns[0].Who != WhoResponder {
+				t.Errorf("due %v, turn %+v; want %v", dueKeys(got), got.Turns[0], want)
 			}
 		})
 	}
 }
 
+// A pull request open on the target's branch is the user's to review: the
+// target is not asked (契約 H).
+func TestConvergeDoesNotAskWhileTheBranchHasAnOpenPR(t *testing.T) {
+	f := critical(longhornRef, "CVE-1", stage.FixedUpstream)
+	in := convergeOn([]Finding{f}, nil)
+	in.OpenPRs["yuanying/fleet-infra"] = []github.PullRequest{{
+		URL: "https://github.com/yuanying/fleet-infra/pull/494", State: github.StateOpen,
+		HeadRef: "vuln-responder/img-index-docker-io-longhornio-longhorn-engine",
+	}}
+	got := converge(in)
+	if len(got.Due) != 0 || got.Turns[0].Who != WhoUser || !strings.Contains(got.Turns[0].Reason, "/pull/494") {
+		t.Errorf("due %v, turn %+v", dueKeys(got), got.Turns[0])
+	}
+}
+
+// What a pull request vuln-responder opened or a Renovate run did not
+// resolve is asked again once it is merged or closed, or once Renovate
+// stays silent for a day (ADR 0017).
+func TestConvergeAsksAgainWhenTheAnswerDidNotResolve(t *testing.T) {
+	f := critical(longhornRef, "CVE-1", stage.FixedUpstream)
+	const pr = "https://github.com/yuanying/fleet-infra/pull/600"
+	const renovateBranch = "renovate/longhorn-1.x"
+	prRec := answered(longhornTarget, now.Add(-time.Hour), responder.OutcomePR, f)
+	prRec.PR = pr
+	kicked := answered(longhornTarget, now.Add(-time.Hour), responder.OutcomeRenovateKicked, f)
+	kicked.RenovateBranch = renovateBranch
+
+	tests := []struct {
+		name  string
+		rec   state.Request
+		setup func(*convergeInput)
+		who   string
+		due   bool
+	}{
+		{"pr not yet read", prRec, func(*convergeInput) {}, WhoUser, false},
+		{"pr merged", prRec, func(in *convergeInput) { in.Replies[pr] = github.PullRequest{URL: pr, State: github.StateMerged} }, WhoResponder, true},
+		{"pr closed", prRec, func(in *convergeInput) { in.Replies[pr] = github.PullRequest{URL: pr, State: github.StateClosed} }, WhoResponder, true},
+		{"renovate pending", kicked, func(*convergeInput) {}, WhoAutomation, false},
+		{"renovate opened its PR", kicked, func(in *convergeInput) {
+			in.OpenPRs["yuanying/fleet-infra"] = []github.PullRequest{{URL: "https://github.com/yuanying/fleet-infra/pull/601", State: github.StateOpen, HeadRef: renovateBranch}}
+		}, WhoUser, false},
+		{"renovate silent for a day", kicked, func(in *convergeInput) { in.Now = now.Add(24 * time.Hour) }, WhoResponder, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			in := convergeOn([]Finding{f}, map[string]state.Request{longhornKey: tc.rec})
+			tc.setup(&in)
+			got := converge(in)
+			if got.Turns[0].Who != tc.who || (len(got.Due) == 1) != tc.due {
+				t.Errorf("turn %+v, due %v; want %s, due %v", got.Turns[0], dueKeys(got), tc.who, tc.due)
+			}
+		})
+	}
+}
+
+// An upstream annotation holds the finding until its review-by date, then
+// asks again (ADR 0017).
+func TestConvergeAsksAgainAfterTheReviewByDate(t *testing.T) {
+	f := critical(longhornRef, "CVE-1", stage.FixedUpstream)
+	f.Annotation = &annotation.Annotation{State: "upstream", Status: "affected", ReviewBy: "2026-10-26"}
+	f.VexExpired = true
+	rec := answered(longhornTarget, now.Add(-5*24*time.Hour), responder.OutcomePR, f)
+	rec.PR = "https://github.com/yuanying/fleet-infra/pull/494"
+	got := converge(convergeOn([]Finding{f}, map[string]state.Request{longhornKey: rec}))
+	if len(got.Due) != 1 || got.Turns[0].Who != WhoResponder {
+		t.Errorf("due %v, turn %+v", dueKeys(got), got.Turns[0])
+	}
+}
+
+// A failure is retried when its wait is over, however many came before
+// (ADR 0017).
+func TestConvergeRetriesAFailureAfterItsWait(t *testing.T) {
+	f := critical(longhornRef, "CVE-1", stage.FixedUpstream)
+	rec := answered(longhornTarget, now.Add(-time.Hour), responder.OutcomeFailed, f)
+	rec.Attempts, rec.NextAttempt = 12, now.Add(time.Hour).Unix()
+	in := convergeOn([]Finding{f}, map[string]state.Request{longhornKey: rec})
+	if got := converge(in); len(got.Due) != 0 || got.Turns[0].Who != WhoResponder {
+		t.Errorf("before the wait: due %v, turn %+v", dueKeys(got), got.Turns[0])
+	}
+	in.Now = now.Add(time.Hour)
+	if got := converge(in); len(got.Due) != 1 {
+		t.Errorf("after the wait: due %v", dueKeys(got))
+	}
+}
+
 // fakeResponder is vuln-responder's A2A host as an HTTP server: SendMessage
-// starts a task, GetTask finds it completed with a pull request.
+// starts a task, GetTask finds it completed with reply.
 type fakeResponder struct {
 	mu       sync.Mutex
-	methods  []string
+	reply    string
 	messages []map[string]any
 }
 
@@ -208,7 +290,6 @@ func (f *fakeResponder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.methods = append(f.methods, req.Method)
 	if r.Header.Get("Authorization") != "Bearer a2a-token" {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
@@ -219,182 +300,116 @@ func (f *fakeResponder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.messages = append(f.messages, req.Params["message"].(map[string]any))
 		result = fmt.Sprintf(`{"task":{"id":"task-%d","contextId":"ctx-1","status":{"state":"TASK_STATE_SUBMITTED"}}}`, len(f.messages))
 	case "GetTask":
-		result = fmt.Sprintf(`{"id":%q,"contextId":"ctx-1","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"parts":[{"text":"上流待ちとして VEX を書いた。https://github.com/yuanying/fleet-infra/pull/240"}]}]}`, req.Params["id"])
+		text, _ := json.Marshal(f.reply)
+		result = fmt.Sprintf(`{"id":%q,"contextId":"ctx-1","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"parts":[{"text":%s}]}]}`, req.Params["id"], text)
 	}
 	_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":%s}`, result)
 }
 
-// texts are the text parts of the messages sent.
-func (f *fakeResponder) texts() []string {
+// data are the data parts of the messages sent.
+func (f *fakeResponder) data() []map[string]any {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var out []string
+	var out []map[string]any
 	for _, m := range f.messages {
-		out = append(out, m["parts"].([]any)[0].(map[string]any)["text"].(string))
+		out = append(out, m["parts"].([]any)[1].(map[string]any)["data"].(map[string]any))
 	}
 	return out
 }
 
-func newBumpTracker(t *testing.T, url, mode string) (*Tracker, *memStore) {
+func newResponderTracker(t *testing.T, url string, store *memStore, repos *fakeRepos, clock *time.Time) *Tracker {
 	t.Helper()
 	tokenFile := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokenFile, []byte("a2a-token"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	store := &memStore{}
 	tokyo, _ := time.LoadLocation("Asia/Tokyo")
 	sched, _ := digest.ParseSchedule("Mon 09:00", tokyo)
 	tr := &Tracker{
-		Store: store,
-		Slack: &fakeSlack{},
+		Store:  store,
+		Slack:  &fakeSlack{},
+		GitHub: repos,
 		Responder: &responder.Requester{
 			Client:      &responder.Client{URL: url, TokenFile: tokenFile},
-			Mode:        mode,
-			TaskTimeout: time.Hour,
-			Log:         logr.Discard(),
-		},
-		Log: logr.Discard(),
-		Now: func() time.Time { return now },
-		Config: Config{
-			DetailSeverities:   map[string]bool{"CRITICAL": true},
-			Location:           tokyo,
-			Schedule:           sched,
-			ResponderNewWithin: 7 * 24 * time.Hour,
-		},
-	}
-	if err := tr.LoadState(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	return tr, store
-}
-
-// With mode fix, each target is asked once for its bumps, over the A2A
-// server; the Renovate pull request is in the text. With vex-only, the bumps
-// add no requests (ADR 0011).
-func TestTrackerRequestsBumps(t *testing.T) {
-	ctx := context.Background()
-	for _, tc := range []struct {
-		mode    string
-		targets []string
-	}{
-		{"fix", []string{"index.docker.io/longhornio/longhorn-engine", "yuanying/hshelf"}},
-		{"vex-only", []string{"index.docker.io/longhornio/longhorn-engine", "yuanying/hshelf"}},
-	} {
-		t.Run(tc.mode, func(t *testing.T) {
-			fake := &fakeResponder{}
-			hs := httptest.NewServer(fake)
-			defer hs.Close()
-			tr, _ := newBumpTracker(t, hs.URL, tc.mode)
-			tr.mu.Lock()
-			tr.snapshot, tr.hasSnapshot = bumpSnapshot(), true
-			tr.mu.Unlock()
-			for range 10 {
-				tr.RespondOnce(ctx)
-			}
-			texts := fake.texts()
-			if len(texts) != len(tc.targets) {
-				t.Fatalf("sent %d requests, want %d:\n%v", len(texts), len(tc.targets), texts)
-			}
-			for i, target := range tc.targets {
-				if !strings.Contains(texts[i], target) {
-					t.Errorf("request %d is not about %s:\n%s", i, target, texts[i])
-				}
-			}
-			longhorn, hshelf := texts[0], texts[1]
-			if !strings.Contains(longhorn, "https://github.com/yuanying/fleet-infra/pull/245") {
-				t.Errorf("the Renovate pull request is not in the text:\n%s", longhorn)
-			}
-			bumps := []struct {
-				text string
-				s    []string
-			}{
-				{longhorn, []string{"CVE-UPSTREAM", "v1.13.1", "sha256:e1"}},
-				{hshelf, []string{"CVE-RELEASED", "1.0.1", "sha256:a2"}},
-			}
-			for _, b := range bumps {
-				for _, s := range b.s {
-					if got := strings.Contains(b.text, s); got != (tc.mode == "fix") {
-						t.Errorf("%q in the text = %v with mode %s:\n%s", s, got, tc.mode, b.text)
-					}
-				}
-			}
-			for _, text := range texts {
-				for _, s := range []string{"CVE-HIGH", "CVE-ANNOTATED", "CVE-IN-MAIN", "CVE-IN-GIT"} {
-					if strings.Contains(text, s) {
-						t.Errorf("%s was asked about:\n%s", s, text)
-					}
-				}
-			}
-		})
-	}
-}
-
-func TestTrackerRequestsTriage(t *testing.T) {
-	fake := &fakeResponder{}
-	hs := httptest.NewServer(fake)
-	defer hs.Close()
-	tokenFile := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(tokenFile, []byte("a2a-token"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	store := &memStore{}
-	slack := &fakeSlack{}
-	clock := now
-	tokyo, _ := time.LoadLocation("Asia/Tokyo")
-	sched, _ := digest.ParseSchedule("Mon 09:00", tokyo)
-	tr := &Tracker{
-		Store: store,
-		Slack: slack,
-		Responder: &responder.Requester{
-			Client:      &responder.Client{URL: hs.URL, TokenFile: tokenFile},
-			Mode:        "vex-only",
+			Mode:        "fix",
 			TaskTimeout: time.Hour,
 			Log:         logr.Discard(),
 		},
 		Metrics: NewMetrics(prometheus.NewRegistry()),
 		Log:     logr.Discard(),
-		Now:     func() time.Time { return clock },
+		Now:     func() time.Time { return *clock },
 		Config: Config{
-			DetailSeverities:   map[string]bool{"CRITICAL": true},
-			Location:           tokyo,
-			Schedule:           sched,
-			ResponderNewWithin: 7 * 24 * time.Hour,
+			FleetInfra:       Repo{Name: "yuanying/fleet-infra", Branch: "main"},
+			Manifests:        []Repo{{Name: "yuanying/fleet-infra", Branch: "main"}, {Name: "yuanying/k8s-manifests-fraction", Branch: "master"}},
+			DetailSeverities: map[string]bool{"CRITICAL": true},
+			Location:         tokyo,
+			Schedule:         sched,
 		},
 	}
-	ctx := context.Background()
-	if err := tr.LoadState(ctx); err != nil {
+	if err := tr.LoadState(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	return tr
+}
+
+func setSnapshot(tr *Tracker, findings ...Finding) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.snapshot = Snapshot{At: now, Findings: findings, Images: responderViews(), Synced: true}
+	tr.hasSnapshot = true
+}
+
+// A branch whose pull request was merged is not pushed to again: the request
+// names the next generation, and the record keeps it (契約 H).
+func TestTrackerNamesTheNextBranchAfterAMergedPR(t *testing.T) {
+	fake := &fakeResponder{reply: "PR を出した\n" + responder.ResultHeader + "\noutcome: pr\npr: https://github.com/yuanying/fleet-infra/pull/700"}
+	hs := httptest.NewServer(fake)
+	defer hs.Close()
+	const branch = "vuln-responder/img-index-docker-io-longhornio-longhorn-engine"
+	repos := &fakeRepos{branches: map[string][]github.PullRequest{
+		"yuanying/fleet-infra " + branch: {{URL: "https://github.com/yuanying/fleet-infra/pull/494", State: github.StateMerged, HeadRef: branch}},
+	}}
+	clock := now
+	store := &memStore{}
+	tr := newResponderTracker(t, hs.URL, store, repos, &clock)
+	setSnapshot(tr, critical(longhornRef, "CVE-1", stage.FixedUpstream))
+
+	tr.RespondOnce(context.Background())
+	data := fake.data()
+	if len(data) != 1 || data[0]["branch"] != branch+"-2" {
+		t.Fatalf("data parts: %v", data)
+	}
+	if rec := store.saved.Requests[longhornKey]; rec.Generation != 2 || rec.Branch != branch+"-2" {
+		t.Errorf("record = %+v", rec)
+	}
+}
+
+// A request answered with the result block is recorded, and the next one
+// waits for the situation to change (ADR 0017).
+func TestTrackerRecordsTheAnswer(t *testing.T) {
+	fake := &fakeResponder{reply: "係は PR を出せない\n" + responder.ResultHeader + "\noutcome: waiting\nturn: user\nreason: scripts/ は書ける範囲の外"}
+	hs := httptest.NewServer(fake)
+	defer hs.Close()
+	clock := now
+	store := &memStore{}
+	tr := newResponderTracker(t, hs.URL, store, &fakeRepos{}, &clock)
+	ctx := context.Background()
 
 	// Nothing is asked before the first evaluation.
 	tr.RespondOnce(ctx)
-	if len(fake.methods) != 0 {
-		t.Fatalf("sent before any evaluation: %v", fake.methods)
+	if len(fake.data()) != 0 {
+		t.Fatal("sent before any evaluation")
 	}
-
-	snap := responderSnapshot()
-	tr.mu.Lock()
-	tr.snapshot, tr.hasSnapshot = snap, true
-	tr.mu.Unlock()
-
-	tr.RespondOnce(ctx)
-	if len(fake.messages) != 1 {
-		t.Fatalf("messages = %d", len(fake.messages))
+	setSnapshot(tr, critical(longhornRef, "CVE-1", stage.FixedUpstream))
+	for range 5 {
+		tr.RespondOnce(ctx)
+		clock = clock.Add(time.Minute)
 	}
-	parts := fake.messages[0]["parts"].([]any)
-	data := parts[1].(map[string]any)["data"].(map[string]any)
-	if data["kind"] != "vuln-triage/v1" || data["mode"] != "vex-only" || data["target"].(map[string]any)["image"] != "ghcr.io/yuanying/nolabel" {
-		t.Errorf("data = %v", data)
+	if n := len(fake.data()); n != 1 {
+		t.Fatalf("sent %d requests, want 1", n)
 	}
-	if store.saved == nil || store.saved.Requests["image:ghcr.io/yuanying/nolabel"].TaskID != "task-1" {
-		t.Fatal("the request was not saved")
-	}
-
-	clock = clock.Add(time.Minute)
-	tr.RespondOnce(ctx)
-	rec := store.saved.Requests["image:ghcr.io/yuanying/nolabel"]
-	if rec.State != "completed" || rec.PR != "https://github.com/yuanying/fleet-infra/pull/240" {
+	rec := store.saved.Requests[longhornKey]
+	if rec.Outcome != "waiting" || rec.Turn != "user" || rec.Reason != "scripts/ は書ける範囲の外" {
 		t.Errorf("record = %+v", rec)
 	}
 
@@ -402,17 +417,50 @@ func TestTrackerRequestsTriage(t *testing.T) {
 	want := `
 # HELP vuln_tracker_responder_request_info A request to vuln-responder for one target, as last seen. The value is when its state last changed (unix seconds).
 # TYPE vuln_tracker_responder_request_info gauge
-vuln_tracker_responder_request_info{pr="https://github.com/yuanying/fleet-infra/pull/240",state="completed",target="ghcr.io/yuanying/nolabel",target_type="image"} ` + fmt.Sprint(float64(clock.Unix())) + `
+vuln_tracker_responder_request_info{pr="",state="completed",target="index.docker.io/longhornio/longhorn-engine",target_type="image"} ` + fmt.Sprint(float64(now.Add(time.Minute).Unix())) + `
 `
 	if err := testutil.CollectAndCompare(c, strings.NewReader(want), "vuln_tracker_responder_request_info"); err != nil {
 		t.Error(err)
 	}
+}
 
-	// The digest tells what happened to the requests.
-	clock = time.Date(2026, 11, 2, 9, 0, 1, 0, tokyo)
-	tr.DigestOnce(ctx)
-	if len(slack.sent) != 1 || !strings.Contains(slack.sent[0], "`ghcr.io/yuanying/nolabel` completed <https://github.com/yuanying/fleet-infra/pull/240|PR>") {
-		t.Errorf("digest:\n%v", slack.sent)
+// The state v0.5 wrote, with findings kept as asked for good, still loads;
+// what it asked about stands as the last request, and is asked again after
+// the 7 days of a review (ADR 0017).
+func TestTrackerReadsTheStateOfV05(t *testing.T) {
+	sentAt := now.Add(-3 * 24 * time.Hour).Unix()
+	old := fmt.Sprintf(`{"initialized":true,"seen":{},"digest":{"sentAt":0,"findings":{}},"requests":{%q:{
+		"type":"image","target":"index.docker.io/longhornio/longhorn-engine","contextId":"ctx-0","taskId":"task-0","state":"completed",
+		"asked":["index.docker.io/longhornio/longhorn-engine|CVE-1|libexpat1|fixed-upstream"],
+		"summary":"PR を出せなかった","sentAt":%d,"updatedAt":%d}}}`, longhornKey, sentAt, sentAt)
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	_, _ = zw.Write([]byte(old))
+	_ = zw.Close()
+	st, err := state.Decode(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fake := &fakeResponder{reply: "x\n" + responder.ResultHeader + "\noutcome: waiting"}
+	hs := httptest.NewServer(fake)
+	defer hs.Close()
+	clock := now
+	store := &memStore{saved: st}
+	tr := newResponderTracker(t, hs.URL, store, &fakeRepos{}, &clock)
+	setSnapshot(tr, critical(longhornRef, "CVE-1", stage.FixedUpstream))
+
+	tr.RespondOnce(context.Background())
+	if n := len(fake.data()); n != 0 {
+		t.Fatalf("asked again within 7 days: %d", n)
+	}
+	clock = now.Add(4 * 24 * time.Hour)
+	tr.RespondOnce(context.Background())
+	if n := len(fake.data()); n != 1 {
+		t.Fatalf("not asked after 7 days: %d", n)
+	}
+	if rec := store.saved.Requests[longhornKey]; rec.Asked != nil {
+		t.Errorf("record = %+v", rec)
 	}
 }
 
@@ -424,21 +472,19 @@ func TestTrackerRequestsOff(t *testing.T) {
 	sched, _ := digest.ParseSchedule("Mon 09:00", tokyo)
 	clock := now
 	tr := &Tracker{Store: store, Slack: slack, Log: logr.Discard(), Now: func() time.Time { return clock },
-		Config: Config{DetailSeverities: map[string]bool{"CRITICAL": true}, Location: tokyo, Schedule: sched, ResponderNewWithin: 7 * 24 * time.Hour}}
+		Config: Config{DetailSeverities: map[string]bool{"CRITICAL": true}, Location: tokyo, Schedule: sched}}
 	ctx := context.Background()
 	if err := tr.LoadState(ctx); err != nil {
 		t.Fatal(err)
 	}
-	tr.mu.Lock()
-	tr.snapshot, tr.hasSnapshot = responderSnapshot(), true
-	tr.mu.Unlock()
+	setSnapshot(tr, critical(longhornRef, "CVE-1", stage.FixedUpstream))
 	tr.RespondOnce(ctx)
 	if n := len(tr.ResponderRequests()); n != 0 {
 		t.Errorf("%d requests recorded while off", n)
 	}
 	clock = time.Date(2026, 11, 2, 9, 0, 1, 0, tokyo)
 	tr.DigestOnce(ctx)
-	if len(slack.sent) != 1 || strings.Contains(slack.sent[0], "vuln-responder") {
+	if len(slack.sent) != 1 || strings.Contains(slack.sent[0], "vuln-responder への依頼") {
 		t.Errorf("digest while off:\n%v", slack.sent)
 	}
 }

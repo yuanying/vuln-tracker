@@ -48,9 +48,15 @@ type Config struct {
 	ResponderURL          string
 	ResponderTokenFile    string
 	ResponderMode         string
-	ResponderNewWithin    time.Duration
 	ResponderTaskTimeout  time.Duration
 	ResponderPollInterval time.Duration
+	// ResponderSeverities are followed to the end and asked about;
+	// ResponderReviewInterval is how long an answer stands when nothing
+	// changes, and ResponderMaxBackoff the longest wait after a failure
+	// (ADR 0017).
+	ResponderSeverities     map[string]bool
+	ResponderReviewInterval time.Duration
+	ResponderMaxBackoff     time.Duration
 	// ResponderWriterConfig is vuln-responder's github-writer.json in
 	// FleetInfra (ADR 0016). Empty: not checked.
 	ResponderWriterConfig string
@@ -71,6 +77,20 @@ type Config struct {
 	GitHubToken     string
 	SlackWebhookURL string
 	TrivyToken      string
+}
+
+func parseSeverities(list string) (map[string]bool, error) {
+	out := map[string]bool{}
+	var errs []error
+	for _, s := range strings.Split(list, ",") {
+		s = strings.ToUpper(strings.TrimSpace(s))
+		if !slices.Contains(Severities, s) {
+			errs = append(errs, fmt.Errorf("%q is not one of %v", s, Severities))
+			continue
+		}
+		out[s] = true
+	}
+	return out, errors.Join(errs...)
 }
 
 func parseRepo(s string) (tracker.Repo, error) {
@@ -107,7 +127,10 @@ func Parse(args []string, getenv func(string) string, extra ...func(*flag.FlagSe
 	fs.StringVar(&c.ResponderURL, "responder-url", "", "A2A endpoint of vuln-responder. Empty: nothing is asked of it.")
 	fs.StringVar(&c.ResponderTokenFile, "responder-token-file", "/var/run/secrets/a2a/token", "ServiceAccount token for the a2a audience, read for every request.")
 	fs.StringVar(&c.ResponderMode, "responder-mode", "vex-only", "What vuln-responder is asked for: vex-only, or fix, which also asks for version bumps.")
-	fs.DurationVar(&c.ResponderNewWithin, "responder-new-within", 7*24*time.Hour, "Findings first seen this recently are asked about.")
+	fs.Duration("responder-new-within", 0, "Deprecated, and of no effect: every finding of --responder-severities is asked about, however old (ADR 0017).")
+	respSev := fs.String("responder-severities", "CRITICAL", "Comma-separated severities whose findings are followed until resolved and asked about.")
+	fs.DurationVar(&c.ResponderReviewInterval, "responder-review-interval", 7*24*time.Hour, "How long vuln-responder's answer stands before the target is asked again when nothing changed.")
+	fs.DurationVar(&c.ResponderMaxBackoff, "responder-max-backoff", 24*time.Hour, "Longest wait before asking again after a failed request.")
 	fs.DurationVar(&c.ResponderTaskTimeout, "responder-task-timeout", 3*time.Hour, "How long a vuln-responder task is waited for.")
 	fs.DurationVar(&c.ResponderPollInterval, "responder-poll-interval", time.Minute, "How often a request is sent or its task looked at.")
 	fs.StringVar(&c.ResponderWriterConfig, "responder-writer-config", "", "Path in --fleet-infra of vuln-responder's github-writer.json, the repositories it can write. Empty: what it cannot fix is not checked.")
@@ -152,7 +175,8 @@ func Parse(args []string, getenv func(string) string, extra ...func(*flag.FlagSe
 		flag string
 		d    time.Duration
 	}{
-		{"--responder-new-within", c.ResponderNewWithin},
+		{"--responder-review-interval", c.ResponderReviewInterval},
+		{"--responder-max-backoff", c.ResponderMaxBackoff},
 		{"--responder-task-timeout", c.ResponderTaskTimeout},
 		{"--responder-poll-interval", c.ResponderPollInterval},
 	} {
@@ -178,14 +202,13 @@ func Parse(args []string, getenv func(string) string, extra ...func(*flag.FlagSe
 	if c.RenovateAuthor, err = regexp.Compile(*renovate); err != nil {
 		errs = append(errs, fmt.Errorf("--renovate-author: %w", err))
 	}
-	c.DetailSeverities = map[string]bool{}
-	for _, s := range strings.Split(*sev, ",") {
-		s = strings.ToUpper(strings.TrimSpace(s))
-		if !slices.Contains(Severities, s) {
-			errs = append(errs, fmt.Errorf("--detail-severities: %q is not one of %v", s, Severities))
-			continue
-		}
-		c.DetailSeverities[s] = true
+	c.DetailSeverities, err = parseSeverities(*sev)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("--detail-severities: %w", err))
+	}
+	c.ResponderSeverities, err = parseSeverities(*respSev)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("--responder-severities: %w", err))
 	}
 	if c.Location, err = time.LoadLocation(*tz); err != nil {
 		errs = append(errs, fmt.Errorf("--timezone: %w", err))

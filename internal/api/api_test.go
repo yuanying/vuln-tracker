@@ -44,6 +44,8 @@ func snapshot() tracker.Snapshot {
 					SourceRepository: "yuanying/hshelf", Source: pipeline.SourceMerged, SourcePRs: []pipeline.PR{reply},
 					ManifestRepository: "yuanying/fleet-infra", Manifest: pipeline.ManifestNoFix,
 				},
+				// Not followed: High.
+				Turn: tracker.Turn{Who: tracker.WhoNone},
 			},
 			{
 				Image: nginx, Stage: stage.Unfixed,
@@ -53,6 +55,7 @@ func snapshot() tracker.Snapshot {
 				// Seen at install: no time to tell.
 				FirstSeen: 0,
 				Pipeline:  tracker.Pipeline{Source: pipeline.SourceNotApplicable, Manifest: pipeline.ManifestNoFix},
+				Turn:      tracker.Turn{Who: tracker.WhoResponder, Reason: "VEX の見直しの期限が過ぎた", Since: at.Add(-time.Hour)},
 			},
 			// Not a detailed severity: left out.
 			{Image: nginx, Stage: stage.Unfixed, Vuln: tracker.Vuln{ID: "CVE-2026-2", Package: "zlib", Severity: "LOW"}},
@@ -106,7 +109,8 @@ func TestFindings(t *testing.T) {
       "manifest": {"state": "no-fix", "repository": "yuanying/fleet-infra", "pullRequests": []},
       "vex": {"state": "none", "status": null, "reviewBy": null, "document": null, "reason": null, "expired": false, "pullRequests": []},
       "workloads": [{"namespace": "hshelf", "kind": "Deployment", "name": "hshelf", "container": "app"}],
-      "firstSeenAt": "2026-10-27T12:00:00Z"
+      "firstSeenAt": "2026-10-27T12:00:00Z",
+      "turn": {"who": "none", "reason": "", "since": null}
     },
     {
       "image": "index.docker.io/library/nginx", "tag": "1.30.5", "digest": "` + dRun + `",
@@ -119,7 +123,8 @@ func TestFindings(t *testing.T) {
               "document": "https://github.com/yuanying/fleet-infra/blob/main/security/vex/index.docker.io/library/nginx.openvex.json",
               "reason": "waiting", "expired": true, "pullRequests": []},
       "workloads": [],
-      "firstSeenAt": null
+      "firstSeenAt": null,
+      "turn": {"who": "responder", "reason": "VEX の見直しの期限が過ぎた", "since": "2026-10-29T11:00:00Z"}
     }
   ]
 }`
