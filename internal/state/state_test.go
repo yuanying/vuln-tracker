@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 var t0 = time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)
@@ -111,10 +113,14 @@ func TestDecodeGarbage(t *testing.T) {
 	}
 }
 
-func newClient(objs ...client.Object) client.Client {
+func scheme() *runtime.Scheme {
 	sch := runtime.NewScheme()
 	_ = corev1.AddToScheme(sch)
-	return fake.NewClientBuilder().WithScheme(sch).WithObjects(objs...).Build()
+	return sch
+}
+
+func newClient(objs ...client.Object) client.Client {
+	return fake.NewClientBuilder().WithScheme(scheme()).WithObjects(objs...).Build()
 }
 
 func TestConfigMapStore(t *testing.T) {
@@ -173,4 +179,71 @@ func TestConfigMapStoreCorrupt(t *testing.T) {
 	if err := st.Save(context.Background(), New()); err != nil {
 		t.Errorf("Save over a corrupt ConfigMap: %v", err)
 	}
+}
+
+// An update the API server made but whose answer was lost does not leave the
+// store with an old resourceVersion, refused for good (ADR 0017).
+func TestConfigMapStoreRecoversFromALostUpdateAnswer(t *testing.T) {
+	ctx := context.Background()
+	lose := false
+	c := fake.NewClientBuilder().WithScheme(scheme()).WithInterceptorFuncs(interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if err := c.Update(ctx, obj, opts...); err != nil {
+				return err
+			}
+			if lose {
+				lose = false
+				return errors.New("context deadline exceeded")
+			}
+			return nil
+		},
+	}).Build()
+	st := &ConfigMapStore{Client: c, Namespace: "ns", Name: "st"}
+	s := New()
+	if err := st.Save(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	s.Observe(t0, []string{"a|CVE-1"})
+	lose = true
+	_ = st.Save(ctx, s) // made, but answered with an error
+	s.Observe(t0.Add(time.Hour), []string{"a|CVE-1", "b|CVE-2"})
+	if err := st.Save(ctx, s); err != nil {
+		t.Fatalf("the save after a lost answer: %v", err)
+	}
+	got, err := (&ConfigMapStore{Client: c, Namespace: "ns", Name: "st"}).Load(ctx)
+	if err != nil || got.FirstSeen("b|CVE-2") == 0 {
+		t.Errorf("the last save is not in the ConfigMap: %+v, %v", got, err)
+	}
+}
+
+// A state someone else wrote is not overwritten with this tracker's, even
+// when its resourceVersion can be read (ADR 0017).
+func TestConfigMapStoreDoesNotOverwriteAnotherWriter(t *testing.T) {
+	ctx := context.Background()
+	c := newClient()
+	st := &ConfigMapStore{Client: c, Namespace: "ns", Name: "st"}
+	if err := st.Save(ctx, New()); err != nil {
+		t.Fatal(err)
+	}
+	other := New()
+	other.Observe(t0, []string{"other|CVE-9"})
+	if err := (&ConfigMapStore{Client: c, Namespace: "ns", Name: "st"}).saveAfterLoad(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	mine := New()
+	mine.Observe(t0, []string{"a|CVE-1"})
+	if err := st.Save(ctx, mine); err == nil {
+		t.Error("overwrote a state another writer saved")
+	}
+	got, _ := (&ConfigMapStore{Client: c, Namespace: "ns", Name: "st"}).Load(ctx)
+	if _, ok := got.Seen["other|CVE-9"]; !ok {
+		t.Errorf("the other writer's state was lost: %+v", got)
+	}
+}
+
+func (s *ConfigMapStore) saveAfterLoad(ctx context.Context, st *State) error {
+	if _, err := s.Load(ctx); err != nil {
+		return err
+	}
+	return s.Save(ctx, st)
 }

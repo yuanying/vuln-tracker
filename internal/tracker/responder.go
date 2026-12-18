@@ -47,15 +47,15 @@ const (
 	// goneHold is how long a followed finding that went missing with its
 	// image is shown as unknown, waiting for a scan of what replaced it.
 	goneHold = 24 * time.Hour
-	// branchChecksPerPass bounds the targets whose branch is read in one
-	// pass of RespondOnce (ADR 0017).
-	branchChecksPerPass = 2
+	// branchReadsPerPass bounds the reads of branches' pull requests in
+	// one pass of RespondOnce (ADR 0017): a generation is read whole, so
+	// a pass may go over it only by starting on one with more
+	// repositories than it.
+	branchReadsPerPass = 6
 	// branchOpenWait is how long a target whose branch had an open pull
 	// request is left before its branch is read again: by then the open
 	// pull requests read every --git-interval show it.
 	branchOpenWait = 10 * time.Minute
-	// maxGenerations bounds the branch names tried before asking.
-	maxGenerations = 20
 )
 
 // sourceRepository reads "<owner>/<repo>" from a GitHub source URL.
@@ -465,9 +465,11 @@ func (t *Tracker) convergeLocked(snap Snapshot, records map[string]state.Request
 // nothing; before the repositories and registries are read, it waits.
 //
 // A request is saved as an attempt before it is sent; if that cannot be
-// saved, nothing is sent. At most branchChecksPerPass targets have their
-// branch read in one pass, and a read that fails stops the pass and makes
-// the target wait, backing off like a failed request.
+// saved, nothing is sent. At most branchReadsPerPass reads of branches go
+// out in one pass; a search for a free branch name that does not fit goes
+// on in the next pass, from the generation kept in the record. A read that
+// fails stops the pass and makes the target wait, backing off like a failed
+// request.
 func (t *Tracker) RespondOnce(ctx context.Context) {
 	if t.Responder == nil {
 		return
@@ -498,13 +500,18 @@ func (t *Tracker) RespondOnce(ctx context.Context) {
 			_ = t.saveRequests(ctx, records)
 		}
 	}()
-	for i, w := range due {
-		if i == branchChecksPerPass {
+	budget := branchReadsPerPass
+	for _, w := range due {
+		if budget <= 0 {
 			return
 		}
 		k := w.Target.Key()
 		rec := records[k]
-		gen, result, reason := t.branchGeneration(ctx, w.Target, rec.Generation)
+		gen, result, reason := t.branchGeneration(ctx, w.Target, rec.Generation, &budget)
+		if gen != max(rec.Generation, 1) {
+			// Where to go on looking, kept for the next pass.
+			rec.Generation, changed = gen, true
+		}
 		switch result {
 		case branchFailed:
 			rec.BranchFailures++
@@ -519,9 +526,11 @@ func (t *Tracker) RespondOnce(ctx context.Context) {
 			rec.BranchReason = "開いた PR がある: " + reason
 			records[k], changed = rec, true
 			continue
+		case branchUnfinished:
+			records[k] = rec
+			return
 		}
 		rec.BranchFailures, rec.BranchNext, rec.BranchReason = 0, 0, ""
-		rec.Generation = gen
 		records[k] = rec
 		w.Branch = responder.BranchName(w.Target, gen)
 		t.Responder.Prepare(now, w, records)
@@ -537,14 +546,17 @@ func (t *Tracker) RespondOnce(ctx context.Context) {
 }
 
 // saveRequests makes records the state's requests and saves the state at
-// once. If it cannot be saved, the requests are left as they were.
+// once. If it cannot be saved, the requests are left as they were. The save
+// lock is held throughout, so no other save writes the records in between.
 func (t *Tracker) saveRequests(ctx context.Context, records map[string]state.Request) error {
+	unlock := t.lockSaving()
+	defer unlock()
 	t.mu.Lock()
 	prev := t.state.Requests
 	t.state.Requests = cloneRequests(records)
-	t.stateDirty = true
+	t.stateEdits++
 	t.mu.Unlock()
-	if err := t.saveState(ctx); err != nil {
+	if err := t.saveStateLocked(ctx); err != nil {
 		t.mu.Lock()
 		t.state.Requests = prev
 		t.mu.Unlock()
@@ -558,15 +570,20 @@ const (
 	branchFree = iota
 	branchOpen
 	branchFailed
+	// branchUnfinished: the pass's reads ran out before a free name was
+	// found; the search goes on from the generation returned.
+	branchUnfinished
 )
 
 // branchGeneration finds the branch to name for a target, starting at gen
 // (契約 H, ADR 0017): a branch with an open pull request is not asked about
 // (branchOpen, with its URL), and one whose pull requests were all merged or
 // closed gives way to the next generation. The source repository and the
-// manifest repositories are looked at. A read that fails is branchFailed,
-// with the error.
-func (t *Tracker) branchGeneration(ctx context.Context, target responder.Target, gen int) (int, int, string) {
+// manifest repositories are looked at. Each read takes one from budget; a
+// generation is not started without enough left for it, unless none was
+// used yet (branchUnfinished). A read that fails is branchFailed, with the
+// error. The generation returned is where the search stopped.
+func (t *Tracker) branchGeneration(ctx context.Context, target responder.Target, gen int, budget *int) (int, int, string) {
 	var repos []string
 	if target.Type == "source" {
 		repos = append(repos, target.Repository)
@@ -577,22 +594,26 @@ func (t *Tracker) branchGeneration(ctx context.Context, target responder.Target,
 		}
 	}
 	gen = max(gen, 1)
-	for range maxGenerations {
+	for {
+		if *budget < len(repos) && *budget < branchReadsPerPass {
+			return gen, branchUnfinished, ""
+		}
 		branch := responder.BranchName(target, gen)
 		used := false
 		for _, repo := range repos {
+			*budget--
 			prs, err := t.GitHub.BranchPullRequests(ctx, repo, branch)
 			if err != nil {
 				t.Log.Error(err, "reading the pull requests of a branch; not asking this time", "repository", repo, "branch", branch)
 				if t.Metrics != nil {
 					t.Metrics.SyncErrors.WithLabelValues(syncTargetPullRequests).Inc()
 				}
-				return 0, branchFailed, responder.Summary([]string{err.Error()})
+				return gen, branchFailed, responder.Summary([]string{err.Error()})
 			}
 			for _, p := range prs {
 				if p.State == github.StateOpen {
 					t.Log.Info("the target's branch has an open pull request; not asking", "target", target.Key(), "pr", p.URL)
-					return 0, branchOpen, p.URL
+					return gen, branchOpen, p.URL
 				}
 				used = true
 			}
@@ -602,8 +623,6 @@ func (t *Tracker) branchGeneration(ctx context.Context, target responder.Target,
 		}
 		gen++
 	}
-	t.Log.Info("every branch name tried was used; not asking", "target", target.Key(), "generation", gen)
-	return 0, branchFailed, fmt.Sprintf("branch の名前を %d 世代まで使い切った", maxGenerations)
 }
 
 // digestRequests are the requests whose state changed since the last digest.

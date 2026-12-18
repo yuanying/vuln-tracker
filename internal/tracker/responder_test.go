@@ -592,3 +592,51 @@ func TestTrackerBacksOffFailingBranchReads(t *testing.T) {
 		t.Error("asked without reading the branch")
 	}
 }
+
+// A target whose first 20 branch names were used gets its request on the
+// 21st, the search going on across passes within the reads a pass may make
+// (ADR 0017).
+func TestTrackerFindsAFreeBranchAcrossPasses(t *testing.T) {
+	fake := &fakeResponder{reply: "x\n" + responder.ResultHeader + "\noutcome: waiting"}
+	hs := httptest.NewServer(fake)
+	defer hs.Close()
+	const branch = "vuln-responder/img-index-docker-io-longhornio-longhorn-engine"
+	used := map[string][]github.PullRequest{}
+	for gen := 1; gen <= 20; gen++ {
+		b := branch
+		if gen > 1 {
+			b = fmt.Sprintf("%s-%d", branch, gen)
+		}
+		used["yuanying/fleet-infra "+b] = []github.PullRequest{{URL: fmt.Sprintf("https://github.com/yuanying/fleet-infra/pull/%d", gen), State: github.StateMerged, HeadRef: b}}
+	}
+	repos := &fakeRepos{branches: used}
+	clock := now
+	tr := newResponderTracker(t, hs.URL, &memStore{}, repos, &clock)
+	setSnapshot(tr, critical(longhornRef, "CVE-1", stage.FixedUpstream))
+
+	for pass := 0; pass < 10 && len(fake.data()) == 0; pass++ {
+		before := repos.called("branch")
+		tr.RespondOnce(context.Background())
+		if n := repos.called("branch") - before; n > branchReadsPerPass {
+			t.Fatalf("pass %d read %d branches", pass, n)
+		}
+		clock = clock.Add(time.Minute)
+	}
+	if got := tr.ResponderRequests()[longhornKey].Branch; got != branch+"-21" {
+		t.Errorf("asked on branch %q, want the 21st", got)
+	}
+}
+
+// A target whose branch was only looked at has no request to show: no
+// request_info series with empty labels (ADR 0005).
+func TestNoRequestInfoBeforeARequest(t *testing.T) {
+	c := &Collector{
+		Snapshot: func() (Snapshot, bool) { return Snapshot{}, false },
+		Requests: func() map[string]state.Request {
+			return map[string]state.Request{longhornKey: {Generation: 3, BranchFailures: 1, BranchNext: now.Unix()}}
+		},
+	}
+	if n := testutil.CollectAndCount(c, "vuln_tracker_responder_request_info"); n != 0 {
+		t.Errorf("%d request_info series for a target never asked", n)
+	}
+}

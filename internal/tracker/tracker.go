@@ -145,9 +145,16 @@ type Tracker struct {
 	snapshot    Snapshot
 	hasSnapshot bool
 	state       *state.State
-	stateDirty  bool
-	lastSave    time.Time
-	digestNext  time.Time
+	// stateEdits counts the changes made to state, and stateSaved the
+	// count the last save held; they differ while state is not saved.
+	stateEdits uint64
+	stateSaved uint64
+	// saving is held from reading state for a save until the save is
+	// done, so an older copy is never written after a newer one (ADR
+	// 0017). It is a channel so that tests can see a save waiting on it.
+	saving     chan struct{}
+	lastSave   time.Time
+	digestNext time.Time
 }
 
 func (t *Tracker) now() time.Time {
@@ -272,7 +279,7 @@ func (t *Tracker) EvaluateOnce(ctx context.Context) {
 		keepTurns(t.state, &t.snapshot, t.severities())
 	}
 	t.hasSnapshot = true
-	t.stateDirty = true
+	t.stateEdits++
 	save := t.lastSave.IsZero() || now.Sub(t.lastSave) >= stateSaveInterval
 	t.mu.Unlock()
 	if reconciled && t.Metrics != nil {
@@ -284,9 +291,30 @@ func (t *Tracker) EvaluateOnce(ctx context.Context) {
 	}
 }
 
+// saveState saves the state if it changed since the last save.
 func (t *Tracker) saveState(ctx context.Context) error {
+	unlock := t.lockSaving()
+	defer unlock()
+	return t.saveStateLocked(ctx)
+}
+
+// lockSaving takes the save lock; the returned func gives it back.
+func (t *Tracker) lockSaving() func() {
 	t.mu.Lock()
-	if !t.stateDirty {
+	if t.saving == nil {
+		t.saving = make(chan struct{}, 1)
+	}
+	saving := t.saving
+	t.mu.Unlock()
+	saving <- struct{}{}
+	return func() { <-saving }
+}
+
+// saveStateLocked is saveState with the save lock held.
+func (t *Tracker) saveStateLocked(ctx context.Context) error {
+	t.mu.Lock()
+	edits := t.stateEdits
+	if edits == t.stateSaved {
 		t.mu.Unlock()
 		return nil
 	}
@@ -307,7 +335,8 @@ func (t *Tracker) saveState(ctx context.Context) error {
 		return err
 	}
 	t.mu.Lock()
-	t.stateDirty = false
+	// What changed while it was written is still to be saved.
+	t.stateSaved = edits
 	t.lastSave = t.now()
 	t.mu.Unlock()
 	return nil
@@ -783,7 +812,7 @@ func (t *Tracker) DigestOnce(ctx context.Context) {
 	t.Log.Info("sent the weekly digest", "new", len(report.New), "advanced", len(report.Advanced), "expired", len(report.Expired))
 	t.mu.Lock()
 	t.state.Digest = state.Digest{SentAt: now.Unix(), Findings: report.Snapshot()}
-	t.stateDirty = true
+	t.stateEdits++
 	t.mu.Unlock()
 	if t.Metrics != nil {
 		t.Metrics.DigestSent.Set(float64(now.Unix()))

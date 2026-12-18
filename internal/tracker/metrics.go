@@ -63,6 +63,11 @@ func (c *Collector) Describe(chan<- *prometheus.Desc) {}
 func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	if c.Requests != nil {
 		for _, r := range c.Requests() {
+			if r.Target == "" {
+				// Only the branch search or its backoff so far: no
+				// request went out.
+				continue
+			}
 			ch <- prometheus.MustNewConstMetric(requestDesc, prometheus.GaugeValue, float64(r.UpdatedAt),
 				r.Target, r.TargetType, r.State, r.PR)
 		}
