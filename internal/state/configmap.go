@@ -28,15 +28,15 @@ type ConfigMapStore struct {
 
 	resourceVersion string
 	exists          bool
-	// ours are the contents this store read or wrote, or tried to write
-	// without learning whether it did: the last read or confirmed one,
-	// and those sent since. A ConfigMap that holds one of them was last
-	// written by this tracker.
-	ours [][]byte
+	// confirmed is the content last read, or last known written.
+	confirmed []byte
+	// unsure holds the contents of writes whose result is not known
+	// since confirmed, while it is not; nothing is written until the
+	// ConfigMap is read back and found to hold confirmed or one of them
+	// (ADR 0017). As no write goes out while unsure, there are at most
+	// two.
+	unsure [][]byte
 }
-
-// maxOurs bounds the contents remembered as this store's own.
-const maxOurs = 8
 
 // Load reads the state. A missing ConfigMap is an empty state. A ConfigMap
 // that cannot be decoded is reported, and an empty state is handed back too,
@@ -53,7 +53,7 @@ func (s *ConfigMapStore) Load(ctx context.Context) (*State, error) {
 	}
 	s.exists, s.resourceVersion = true, cm.ResourceVersion
 	b, ok := cm.BinaryData[DataKey]
-	s.ours = [][]byte{b}
+	s.confirmed, s.unsure = b, nil
 	if !ok {
 		return New(), nil
 	}
@@ -69,29 +69,38 @@ func (s *ConfigMapStore) Load(ctx context.Context) (*State, error) {
 // strategy should rule out — is refused rather than overwritten.
 //
 // When a write fails, it may still have been made: the answer can be lost
-// after the API server took it. So the ConfigMap is read back (ADR 0017):
-// if it holds what was being written, the save is done; if it holds
-// something this store wrote before, its resourceVersion is taken and the
-// write is tried once more; if it holds anything else, someone else wrote
-// it, and the save fails without overwriting it.
+// after the API server took it. So the ConfigMap is read back (ADR 0017),
+// before anything else is written: if it holds what was being written, that
+// save is done; if it holds what this store last knew, or what it may have
+// written since, its resourceVersion is taken and writing goes on; if it
+// holds anything else, someone else wrote it, and nothing is written over
+// it. Until it can be read back, Save fails without writing.
 func (s *ConfigMapStore) Save(ctx context.Context, st *State) error {
 	b, err := Encode(st)
 	if err != nil {
 		return err
 	}
-	s.remember(b)
-	err = s.write(ctx, b)
-	if err == nil {
-		return nil
+	if len(s.unsure) > 0 {
+		done, err := s.readBack(ctx, b)
+		if err != nil || done {
+			return err
+		}
 	}
-	retry, rerr := s.reconcile(ctx, b)
-	if rerr != nil {
-		return fmt.Errorf("%w; reading it back: %w", err, rerr)
+	for range 2 {
+		werr := s.write(ctx, b)
+		if werr == nil {
+			return nil
+		}
+		s.unsure = append(s.unsure, b)
+		done, err := s.readBack(ctx, b)
+		if err != nil {
+			return fmt.Errorf("%w; reading it back: %w", werr, err)
+		}
+		if done {
+			return nil
+		}
 	}
-	if !retry {
-		return nil
-	}
-	return s.write(ctx, b)
+	return fmt.Errorf("ConfigMap %s/%s: still not written after reading it back", s.Namespace, s.Name)
 }
 
 func (s *ConfigMapStore) write(ctx context.Context, b []byte) error {
@@ -114,39 +123,28 @@ func (s *ConfigMapStore) write(ctx context.Context, b []byte) error {
 		}
 	}
 	s.exists, s.resourceVersion = true, cm.ResourceVersion
-	s.ours = [][]byte{b}
+	s.confirmed, s.unsure = b, nil
 	return nil
 }
 
-// reconcile reads the ConfigMap back after a failed write of b, and tells
-// whether to write b again.
-func (s *ConfigMapStore) reconcile(ctx context.Context, b []byte) (bool, error) {
+// readBack reads the ConfigMap while the result of a write is not known,
+// and tells whether it already holds b. On an error the store stays unsure.
+func (s *ConfigMapStore) readBack(ctx context.Context, b []byte) (bool, error) {
 	var cm corev1.ConfigMap
 	err := s.Client.Get(ctx, client.ObjectKey{Namespace: s.Namespace, Name: s.Name}, &cm)
 	if apierrors.IsNotFound(err) {
-		s.exists = false
-		return true, nil
+		s.exists, s.confirmed, s.unsure = false, nil, nil
+		return false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("reading ConfigMap %s/%s back: %w", s.Namespace, s.Name, err)
 	}
 	got := cm.BinaryData[DataKey]
-	switch {
-	case bytes.Equal(got, b):
-		s.exists, s.resourceVersion = true, cm.ResourceVersion
-		s.ours = [][]byte{b}
-		return false, nil
-	case slices.ContainsFunc(s.ours, func(o []byte) bool { return bytes.Equal(o, got) }):
-		s.exists, s.resourceVersion = true, cm.ResourceVersion
-		return true, nil
+	same := func(o []byte) bool { return bytes.Equal(o, got) }
+	if !same(s.confirmed) && !slices.ContainsFunc(s.unsure, same) {
+		return false, fmt.Errorf("ConfigMap %s/%s holds a state this tracker did not write (resourceVersion %s); not overwriting it", s.Namespace, s.Name, cm.ResourceVersion)
 	}
-	return false, fmt.Errorf("ConfigMap %s/%s holds a state this tracker did not write (resourceVersion %s); not overwriting it", s.Namespace, s.Name, cm.ResourceVersion)
-}
-
-// remember keeps b as a content this store may have written.
-func (s *ConfigMapStore) remember(b []byte) {
-	s.ours = append(s.ours, b)
-	if len(s.ours) > maxOurs {
-		s.ours = append(s.ours[:1], s.ours[len(s.ours)-maxOurs+1:]...)
-	}
+	s.exists, s.resourceVersion = true, cm.ResourceVersion
+	s.confirmed, s.unsure = got, nil
+	return bytes.Equal(got, b), nil
 }

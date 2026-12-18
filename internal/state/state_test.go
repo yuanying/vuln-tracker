@@ -247,3 +247,56 @@ func (s *ConfigMapStore) saveAfterLoad(ctx context.Context, st *State) error {
 	}
 	return s.Save(ctx, st)
 }
+
+// A write whose result was lost is not forgotten while the API server cannot
+// be reached: once it can, saving goes on (ADR 0017). Without that, the lost
+// write looked like another writer's, and nothing was saved again.
+func TestConfigMapStoreRecoversAfterAnOutage(t *testing.T) {
+	ctx := context.Background()
+	var applyThenFail, down bool
+	c := fake.NewClientBuilder().WithScheme(scheme()).WithInterceptorFuncs(interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if down {
+				return errors.New("connection refused")
+			}
+			if err := c.Update(ctx, obj, opts...); err != nil {
+				return err
+			}
+			if applyThenFail {
+				applyThenFail, down = false, true
+				return errors.New("context deadline exceeded")
+			}
+			return nil
+		},
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if down {
+				return errors.New("connection refused")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	st := &ConfigMapStore{Client: c, Namespace: "ns", Name: "st"}
+	s := New()
+	if err := st.Save(ctx, s); err != nil { // A
+		t.Fatal(err)
+	}
+	s.Observe(t0, []string{"a|CVE-1"})
+	applyThenFail = true
+	if err := st.Save(ctx, s); err == nil { // B: made, but the answer and the read back are lost
+		t.Fatal("B reported saved")
+	}
+	for i := range 8 { // C, while the API server cannot be reached
+		s.Observe(t0.Add(time.Duration(i+1)*time.Minute), []string{"a|CVE-1", "c|CVE-3"})
+		if err := st.Save(ctx, s); err == nil {
+			t.Fatal("saved while down")
+		}
+	}
+	down = false
+	if err := st.Save(ctx, s); err != nil {
+		t.Fatalf("saving after the outage: %v", err)
+	}
+	got, _ := (&ConfigMapStore{Client: c, Namespace: "ns", Name: "st"}).Load(ctx)
+	if _, ok := got.Seen["c|CVE-3"]; !ok {
+		t.Errorf("C is not in the ConfigMap: %+v", got)
+	}
+}
