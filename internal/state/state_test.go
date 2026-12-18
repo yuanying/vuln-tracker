@@ -3,13 +3,16 @@ package state
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -339,5 +342,65 @@ func TestConfigMapStoreKnowsAWriteMadeLate(t *testing.T) {
 	got, _ := (&ConfigMapStore{Client: c, Namespace: "ns", Name: "st"}).Load(ctx)
 	if _, ok := got.Seen["c|CVE-3"]; !ok {
 		t.Errorf("C is not in the ConfigMap: %+v", got)
+	}
+}
+
+// forbiddingClient refuses every Update with 403 while forbid is set.
+func forbiddingClient(forbid *bool) client.Client {
+	return fake.NewClientBuilder().WithScheme(scheme()).WithInterceptorFuncs(interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if *forbid {
+				return apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, obj.GetName(), errors.New("RBAC"))
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+	}).Build()
+}
+
+// Writes the API server refused are not kept as maybe made: a long refusal
+// does not pile up states in memory (ADR 0017).
+func TestConfigMapStoreKeepsNothingOfRefusedWrites(t *testing.T) {
+	ctx := context.Background()
+	forbid := false
+	st := &ConfigMapStore{Client: forbiddingClient(&forbid), Namespace: "ns", Name: "st"}
+	s := New()
+	if err := st.Save(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	forbid = true
+	for i := range 30 {
+		s.Observe(t0.Add(time.Duration(i)*time.Minute), []string{fmt.Sprintf("a|CVE-%d", i)})
+		_ = st.Save(ctx, s)
+	}
+	if n := len(st.unsure); n != 0 {
+		t.Errorf("kept %d refused writes", n)
+	}
+}
+
+// Saving goes on once the API server stops refusing it.
+func TestConfigMapStoreSavesAfterRefusals(t *testing.T) {
+	ctx := context.Background()
+	forbid := false
+	c := forbiddingClient(&forbid)
+	st := &ConfigMapStore{Client: c, Namespace: "ns", Name: "st"}
+	s := New()
+	if err := st.Save(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	forbid = true
+	for i := range 5 {
+		s.Observe(t0.Add(time.Duration(i)*time.Minute), []string{"a|CVE-1"})
+		if err := st.Save(ctx, s); err == nil {
+			t.Fatal("a refused save reported saved")
+		}
+	}
+	forbid = false
+	s.Observe(t0.Add(time.Hour), []string{"a|CVE-1", "b|CVE-2"})
+	if err := st.Save(ctx, s); err != nil {
+		t.Fatalf("saving after the refusals: %v", err)
+	}
+	got, _ := (&ConfigMapStore{Client: c, Namespace: "ns", Name: "st"}).Load(ctx)
+	if _, ok := got.Seen["b|CVE-2"]; !ok {
+		t.Errorf("the last save is not in the ConfigMap: %+v", got)
 	}
 }
