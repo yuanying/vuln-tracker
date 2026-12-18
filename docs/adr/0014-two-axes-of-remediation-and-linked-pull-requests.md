@@ -158,7 +158,8 @@ App を作る前に `GITHUB_TOKEN` の PAT で動かす場合も、PAT の上限
 vuln-responder に頼む直前に、target の branch の PR を `GET /repos/{repo}/pulls?state=all&head=<owner>:<branch>` で読む。
 ソースのリポジトリ（source の target のとき）と、`--fleet-infra`・`--manifests` のリポジトリの 2〜3 回で、世代を上げたときはその分増える。
 頼むのは 1 巡回（1 分）に 1 件までで、ふだんは 1 target に 7 日に 1 回ほどなので、増えるのは 1 時間に数回である。
-失敗が続いて全 target が初めの間隔で回る最悪の場合でも 1 時間に 180 回で、合計は **450 以下**（上限の 1 割）に収まる。
+1 巡回に branch を読む target は 2 つまで（1 時間に 360 回以下）で、読みの失敗は target ごとに 10 分から倍々で間をあけるので、
+合計は **640 以下**（上限の 13%）に収まる。
 返事の PR の状態の読みは今のまま（`--git-interval`）で、ADR 0017 はそれを「PR がマージ済み・閉じた」の判断にも使う。
 
 ### メトリクス

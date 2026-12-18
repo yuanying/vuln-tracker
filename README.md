@@ -192,11 +192,12 @@ PR は「直すつもり」の印で、直ったかどうかはスキャンで�
 
 | 前回の返事 | 誰の番 | 頼み直すとき |
 |---|---|---|
-| `pr` | `user`（PR が開いている間） | PR がマージ済みか閉じたのに未解決 |
+| `pr` | `user`（PR が開いている間） | PR がマージ済みか閉じたのに未解決、または PR が 1 日読めない |
 | `renovate-kicked` | `automation`（Renovate の PR 待ち）、PR が出たら `user` | 1 日たっても Renovate の PR が出ない |
 | `waiting` | 返事の `turn` | 状況が変わった（本番の版・修正版・新しい発見）、VEX の見直す期限が過ぎた、7 日たった |
 | `not-needed` | `user` | 同上 |
 | 失敗（送れない・`failed`・`rejected`・time out・返事の塊が無い・`outcome` が分からない） | `responder` | 10 分から倍々、最大 1 日の間隔で、上限なし |
+| 届いたか分からない（接続が切れた・502・504、送る前に保存した試行が再起動後に残っていた） | `responder` | 60 分待ち、branch を読んでから |
 
 ### 依頼
 
@@ -209,6 +210,8 @@ PR は「直すつもり」の印で、直ったかどうかはスキャンで�
 | 返事 | 返事の末尾の `vuln-triage-result/v1` の塊（`outcome`・`turn`・`pr`・`renovate-branch`・`reason`）を読み、記録する |
 | context | vuln-responder が採番した contextId を target ごとに覚え、次の依頼を同じ context に続ける。知らないと言われたら新しい context で送り直す |
 | 同時に | 1 件まで。Task が終わるまで次を送らない |
+| 送る前の保存 | 試行（ID・時刻・branch）を状態に保存してから送る。保存できなければ送らない。試行の ID は A2A の messageId に使う |
+| branch の読み | 1 巡回に 2 target まで。読めなければ target ごとに 10 分から倍々（最大 `--responder-max-backoff`）で間をあける |
 
 有効にするには、Deployment に `--responder-url` を足し、vuln-responder の受け付ける呼び出し元に `system:serviceaccount:vuln-tracker:vuln-tracker` を足す。token の volume は `config/` に入っている。
 
