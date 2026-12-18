@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -224,6 +225,10 @@ func TestConvergeAsksAgainWhenTheAnswerDidNotResolve(t *testing.T) {
 		due   bool
 	}{
 		{"pr not yet read", prRec, func(*convergeInput) {}, WhoUser, false},
+		// A pull request that cannot be read must not hold the finding for
+		// good: after a day the target is asked again (and its branch
+		// looked at before that).
+		{"pr unreadable for a day", prRec, func(in *convergeInput) { in.Now = now.Add(24 * time.Hour) }, WhoResponder, true},
 		{"pr merged", prRec, func(in *convergeInput) { in.Replies[pr] = github.PullRequest{URL: pr, State: github.StateMerged} }, WhoResponder, true},
 		{"pr closed", prRec, func(in *convergeInput) { in.Replies[pr] = github.PullRequest{URL: pr, State: github.StateClosed} }, WhoResponder, true},
 		{"renovate pending", kicked, func(*convergeInput) {}, WhoAutomation, false},
@@ -505,5 +510,85 @@ vuln_tracker_responder_request_info{pr="",state="working",target="yuanying/hshel
 `
 	if err := testutil.CollectAndCompare(c, strings.NewReader(want)); err != nil {
 		t.Error(err)
+	}
+}
+
+// An attempt that cannot be saved is not sent: after a restart it would be
+// sent again (ADR 0017).
+func TestTrackerDoesNotSendWhatItCannotSave(t *testing.T) {
+	fake := &fakeResponder{reply: "x\n" + responder.ResultHeader + "\noutcome: waiting"}
+	hs := httptest.NewServer(fake)
+	defer hs.Close()
+	clock := now
+	store := &memStore{}
+	tr := newResponderTracker(t, hs.URL, store, &fakeRepos{}, &clock)
+	setSnapshot(tr, critical(longhornRef, "CVE-1", stage.FixedUpstream))
+	store.failing = true
+
+	tr.RespondOnce(context.Background())
+	if n := len(fake.data()); n != 0 {
+		t.Fatalf("sent %d requests that were not saved", n)
+	}
+	if rec, ok := tr.ResponderRequests()[longhornKey]; ok {
+		t.Errorf("an attempt that was not saved is kept: %+v", rec)
+	}
+}
+
+// An attempt found saved but not settled after a restart may have been
+// delivered: it is not sent again before vuln-responder's time limit, and
+// then only after the branch is looked at (ADR 0017).
+func TestTrackerWaitsOnAnAttemptThatMayHaveGoneOut(t *testing.T) {
+	fake := &fakeResponder{reply: "x\n" + responder.ResultHeader + "\noutcome: waiting"}
+	hs := httptest.NewServer(fake)
+	defer hs.Close()
+	f := critical(longhornRef, "CVE-1", stage.FixedUpstream)
+	rec := answered(longhornTarget, now, "", f)
+	rec.TaskID, rec.State, rec.AttemptID = "", responder.StateSending, "attempt-1"
+	rec.NextAttempt = now.Add(responder.UnsureWait).Unix()
+	st := state.New()
+	st.Requests[longhornKey] = rec
+	clock := now.Add(time.Minute)
+	repos := &fakeRepos{}
+	tr := newResponderTracker(t, hs.URL, &memStore{saved: st}, repos, &clock)
+	setSnapshot(tr, f)
+
+	tr.RespondOnce(context.Background())
+	if n := len(fake.data()); n != 0 || repos.called("branch") != 0 {
+		t.Fatalf("sent %d, read the branch %d times within the time limit", n, repos.called("branch"))
+	}
+	clock = now.Add(responder.UnsureWait)
+	tr.RespondOnce(context.Background())
+	if n := len(fake.data()); n != 1 || repos.called("branch") == 0 {
+		t.Errorf("after the time limit: sent %d, read the branch %d times", n, repos.called("branch"))
+	}
+}
+
+// Reading the branch keeps failing while GitHub is down: the reads back off
+// per target, are bounded per pass, and are counted (ADR 0017, ADR 0014).
+func TestTrackerBacksOffFailingBranchReads(t *testing.T) {
+	fake := &fakeResponder{reply: "x\n" + responder.ResultHeader + "\noutcome: waiting"}
+	hs := httptest.NewServer(fake)
+	defer hs.Close()
+	repos := &fakeRepos{branchErr: errors.New("502 Bad Gateway")}
+	clock := now
+	tr := newResponderTracker(t, hs.URL, &memStore{}, repos, &clock)
+	setSnapshot(tr, critical(longhornRef, "CVE-1", stage.FixedUpstream), critical(hshelfRef, "CVE-2", stage.Unfixed))
+
+	for range 12 * 60 {
+		tr.RespondOnce(context.Background())
+		clock = clock.Add(time.Minute)
+	}
+	// Each target: 10, 20, 40, … minutes apart, so 7 reads in 12 hours.
+	if n := repos.called("branch"); n > 2*7 {
+		t.Errorf("read the branches %d times in 12 hours", n)
+	}
+	if n := testutil.ToFloat64(tr.Metrics.SyncErrors.WithLabelValues("pull-requests")); n != float64(repos.called("branch")) {
+		t.Errorf("counted %v failures of %d reads", n, repos.called("branch"))
+	}
+	if rec := tr.ResponderRequests()[longhornKey]; rec.BranchFailures == 0 || rec.BranchNext <= clock.Unix()-3600 {
+		t.Errorf("the failures are not recorded: %+v", rec)
+	}
+	if len(fake.data()) != 0 {
+		t.Error("asked without reading the branch")
 	}
 }

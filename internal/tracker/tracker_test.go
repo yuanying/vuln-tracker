@@ -83,8 +83,10 @@ type fakeRepos struct {
 	// heads overrides a repository's head, so its files are read again.
 	heads    map[string]string
 	archived map[string]bool
-	// branches are the pull requests of a branch, by "<repo> <branch>".
-	branches map[string][]github.PullRequest
+	// branches are the pull requests of a branch, by "<repo> <branch>";
+	// branchErr fails every read of them.
+	branches  map[string][]github.PullRequest
+	branchErr error
 }
 
 func (f *fakeRepos) count(call string) {
@@ -148,8 +150,12 @@ func (f *fakeRepos) PullRequest(_ context.Context, repo string, n int) (github.P
 
 func (f *fakeRepos) BranchPullRequests(_ context.Context, repo, branch string) ([]github.PullRequest, error) {
 	f.count("branch " + repo + " " + branch)
+	f.count("branch")
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.branchErr != nil {
+		return nil, f.branchErr
+	}
 	return f.branches[repo+" "+branch], nil
 }
 
@@ -162,6 +168,8 @@ type memStore struct {
 	mu    sync.Mutex
 	saved *state.State
 	saves int
+	// failing fails every save.
+	failing bool
 }
 
 func (m *memStore) Load(context.Context) (*state.State, error) {
@@ -175,6 +183,9 @@ func (m *memStore) Load(context.Context) (*state.State, error) {
 func (m *memStore) Save(_ context.Context, s *state.State) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failing {
+		return errors.New("etcdserver: request timed out")
+	}
 	b, _ := state.Encode(s)
 	m.saved, _ = state.Decode(b)
 	m.saves++

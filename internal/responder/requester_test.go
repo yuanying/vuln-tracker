@@ -207,6 +207,31 @@ func TestFailuresBackOffUpToTheLimit(t *testing.T) {
 	}
 }
 
+// A send that may have reached vuln-responder is not taken for refused: the
+// target waits for vuln-responder's time limit, and the message carries the
+// attempt's ID, saved before it went out (ADR 0017).
+func TestUncertainSendWaitsForTheTaskTimeLimit(t *testing.T) {
+	f := newFake()
+	f.sendErr = &UncertainError{errors.New("connection reset by peer")}
+	r := newRequester(f)
+	recs := map[string]state.Request{}
+	const key = "source:yuanying/hshelf"
+	w := hshelfWanted(finding(hshelfImage, "CVE-1", "json", "sha256:aa"))
+
+	r.Prepare(t0, w, recs)
+	prepared := recs[key]
+	if prepared.State != StateSending || prepared.AttemptID == "" || prepared.NextAttempt != t0.Add(UnsureWait).Unix() {
+		t.Fatalf("prepared record = %+v", prepared)
+	}
+	r.Deliver(context.Background(), t0, w, recs)
+	if f.sent[0].MessageID != prepared.AttemptID {
+		t.Errorf("messageId = %q, want the attempt %q", f.sent[0].MessageID, prepared.AttemptID)
+	}
+	if rec := recs[key]; rec.State != StateUnsure || rec.NextAttempt != t0.Add(UnsureWait).Unix() {
+		t.Errorf("record = %+v, want unsure until %v", rec, t0.Add(UnsureWait))
+	}
+}
+
 func TestTaskFailures(t *testing.T) {
 	ctx := context.Background()
 	const key = "source:yuanying/hshelf"
@@ -304,6 +329,9 @@ func TestParseResult(t *testing.T) {
 		{"pr from the text", []string{"https://github.com/yuanying/hshelf/pull/9 を出した\n" + ResultHeader + "\noutcome: pr"},
 			Result{Outcome: "pr", PR: "https://github.com/yuanying/hshelf/pull/9"}, true},
 		{"no block", []string{"PR を出した"}, Result{}, false},
+		// A URL the tracker cannot read a pull request from is no pull
+		// request: it would never be found merged or closed.
+		{"pull request 0", []string{reply("出した", "outcome: pr", "pr: https://github.com/yuanying/fleet-infra/pull/0")}, Result{}, false},
 		{"pr without a pull request", []string{reply("出した", "outcome: pr")}, Result{}, false},
 		{"renovate without a branch", []string{reply("起こした", "outcome: renovate-kicked")}, Result{}, false},
 	}

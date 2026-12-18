@@ -76,7 +76,7 @@ func ParseResult(texts []string) (Result, error) {
 		case "turn":
 			r.Turn = v
 		case "pr":
-			r.PR = pullRequestRE.FindString(v)
+			r.PR = PullRequestURL([]string{v})
 		case "renovate-branch":
 			r.RenovateBranch = v
 		case "reason":

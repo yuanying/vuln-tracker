@@ -48,9 +48,14 @@ type Request struct {
 	Target string `json:"target"`
 	// ContextID is the context vuln-responder numbered for the target.
 	ContextID string `json:"contextId,omitempty"`
+	// AttemptID identifies the last attempt, saved before it is sent and
+	// sent as the A2A messageId (ADR 0017).
+	AttemptID string `json:"attemptId,omitempty"`
 	// TaskID is the last task sent.
 	TaskID string `json:"taskId,omitempty"`
-	// State is the task's state, or the tracker's own "error" or "timeout".
+	// State is the task's state, or the tracker's own "sending" (saved,
+	// being sent), "unsure" (may have been delivered), "error" (refused)
+	// or "timeout".
 	State string `json:"state,omitempty"`
 	// Asked are the finding keys records of v0.5 and before kept as asked
 	// for good. They are read as the findings of the last request
@@ -82,6 +87,12 @@ type Request struct {
 	// again, in unix seconds.
 	Attempts    int   `json:"attempts,omitempty"`
 	NextAttempt int64 `json:"next,omitempty"`
+	// BranchFailures counts the failed reads of the branch's pull requests
+	// in a row; BranchNext is when the branch may be read again, in unix
+	// seconds, and BranchReason why it waits (ADR 0017).
+	BranchFailures int    `json:"branchFailures,omitempty"`
+	BranchNext     int64  `json:"branchNext,omitempty"`
+	BranchReason   string `json:"branchReason,omitempty"`
 	// SentAt is when the last request was sent, and UpdatedAt when the state
 	// last changed, in unix seconds.
 	SentAt    int64 `json:"sentAt,omitempty"`

@@ -40,9 +40,20 @@ const (
 	// renovateWait is how long Renovate has to open its pull request after
 	// vuln-responder kicked it, before the target is asked again.
 	renovateWait = 24 * time.Hour
+	// prReadHold is how long a pull request a reply named that cannot be
+	// read holds the finding as the user's, before the target is asked
+	// again.
+	prReadHold = 24 * time.Hour
 	// goneHold is how long a followed finding that went missing with its
 	// image is shown as unknown, waiting for a scan of what replaced it.
 	goneHold = 24 * time.Hour
+	// branchChecksPerPass bounds the targets whose branch is read in one
+	// pass of RespondOnce (ADR 0017).
+	branchChecksPerPass = 2
+	// branchOpenWait is how long a target whose branch had an open pull
+	// request is left before its branch is read again: by then the open
+	// pull requests read every --git-interval show it.
+	branchOpenWait = 10 * time.Minute
 	// maxGenerations bounds the branch names tried before asking.
 	maxGenerations = 20
 )
@@ -189,7 +200,7 @@ func converge(in convergeInput) convergence {
 			byTarget[target.Key()] = w
 		}
 		w.Findings = append(w.Findings, rf)
-		if d.due && in.Now.Unix() >= rec.NextAttempt && !responder.Running(rec) {
+		if d.due && in.Now.Unix() >= rec.NextAttempt && in.Now.Unix() >= rec.BranchNext && !responder.Running(rec) {
 			due[target.Key()] = true
 		}
 	}
@@ -250,6 +261,12 @@ func (in convergeInput) decide(f Finding, rf responder.Finding, target responder
 
 	// vuln-responder's to answer for, from here on.
 	ask := func(reason string) decision {
+		if in.Now.Unix() < rec.BranchNext {
+			// The branch could not be read, or had an open pull
+			// request, when last looked at.
+			return decision{who: WhoResponder, askable: true,
+				reason: fmt.Sprintf("%s。branch: %s。次は %s", reason, rec.BranchReason, in.clock(rec.BranchNext))}
+		}
 		return decision{who: WhoResponder, reason: reason, askable: true, due: true}
 	}
 	wait := func(who, reason string) decision {
@@ -263,14 +280,20 @@ func (in convergeInput) decide(f Finding, rf responder.Finding, target responder
 		return decision{who: WhoResponder, reason: "依頼中", askable: true}
 	case !hasRec || rec.SentAt == 0:
 		return ask("まだ頼んでいない")
+	case rec.State == responder.StateSending || rec.State == responder.StateUnsure:
+		// It may have been delivered: give vuln-responder its time
+		// limit, then look at the branch before asking again.
+		d := ask(fmt.Sprintf("前回の依頼が届いたか分からない（%s）。%s に branch を見てから頼み直す", failure(rec), in.clock(rec.NextAttempt)))
+		d.due = d.due && in.Now.Unix() >= rec.NextAttempt
+		return d
 	case !covered(rec, rf):
 		if askedBefore(rec, rf) {
 			return ask("前回の依頼の後に状況が変わった（本番の版か修正版）")
 		}
 		return ask("まだ頼んでいない")
 	case rec.Attempts > 0:
-		d := ask(fmt.Sprintf("前回の依頼が失敗（%s）。次は %s", failure(rec), time.Unix(rec.NextAttempt, 0).In(in.loc()).Format("01-02 15:04")))
-		d.due = in.Now.Unix() >= rec.NextAttempt
+		d := ask(fmt.Sprintf("前回の依頼が失敗（%s）。次は %s", failure(rec), in.clock(rec.NextAttempt)))
+		d.due = d.due && in.Now.Unix() >= rec.NextAttempt
 		return d
 	case f.VexExpired && f.Annotation != nil && rec.SentAt < in.expiry(f.Annotation.ReviewBy):
 		return ask("VEX の見直しの期限が過ぎた")
@@ -278,10 +301,16 @@ func (in convergeInput) decide(f Finding, rf responder.Finding, target responder
 	switch rec.Outcome {
 	case responder.OutcomePR:
 		pr, read := in.Replies[rec.PR]
-		if read && pr.State != github.StateOpen {
+		switch {
+		case read && pr.State != github.StateOpen:
 			return ask("前回の PR が " + pr.State + " になったが、まだ直っていない")
+		case read:
+			return decision{who: WhoUser, reason: "PR のレビュー待ち: " + rec.PR, askable: true}
+		case in.Now.Sub(time.Unix(rec.RepliedAt, 0)) < prReadHold:
+			return decision{who: WhoUser, reason: "PR のレビュー待ち（まだ読めていない）: " + rec.PR, askable: true}
 		}
-		return decision{who: WhoUser, reason: "PR のレビュー待ち: " + rec.PR, askable: true}
+		// Not read for a day: asking again looks at the branch first.
+		return ask("前回の PR が " + durationText(prReadHold) + " 読めない: " + rec.PR)
 	case responder.OutcomeRenovateKicked:
 		if u := in.openOnBranch(rec.RenovateBranch); u != "" {
 			return decision{who: WhoUser, reason: "Renovate の PR のレビュー待ち: " + u, askable: true}
@@ -301,6 +330,10 @@ func (in convergeInput) decide(f Finding, rf responder.Finding, target responder
 	}
 	// A record of v0.5 and before: asked, with no result block to read.
 	return wait(WhoUser, "前回の依頼の返事に結果の塊が無い（v0.5 以前の記録）")
+}
+
+func (in convergeInput) clock(unix int64) string {
+	return time.Unix(unix, 0).In(in.loc()).Format("01-02 15:04")
 }
 
 func (in convergeInput) loc() *time.Location {
@@ -430,6 +463,11 @@ func (t *Tracker) convergeLocked(snap Snapshot, records map[string]state.Request
 // RespondOnce looks at the running request, or else sends one request to the
 // first target that is due (ADR 0009, ADR 0017). Without a responder it does
 // nothing; before the repositories and registries are read, it waits.
+//
+// A request is saved as an attempt before it is sent; if that cannot be
+// saved, nothing is sent. At most branchChecksPerPass targets have their
+// branch read in one pass, and a read that fails stops the pass and makes
+// the target wait, backing off like a failed request.
 func (t *Tracker) RespondOnce(ctx context.Context) {
 	if t.Responder == nil {
 		return
@@ -448,43 +486,87 @@ func (t *Tracker) RespondOnce(ctx context.Context) {
 	}
 	t.mu.Unlock()
 
-	changed := false
 	if busy {
-		changed = t.Responder.Poll(ctx, now, key, records)
-	} else {
-		for _, w := range due {
-			k := w.Target.Key()
-			gen, ok := t.branchGeneration(ctx, w.Target, records[k].Generation)
-			if !ok {
-				continue
-			}
-			rec := records[k]
-			rec.Generation = gen
-			records[k] = rec
-			w.Branch = responder.BranchName(w.Target, gen)
-			t.Responder.Send(ctx, now, w, records)
-			changed = true
-			break
+		if t.Responder.Poll(ctx, now, key, records) {
+			_ = t.saveRequests(ctx, records)
 		}
-	}
-	if !changed {
 		return
 	}
+	changed := false
+	defer func() {
+		if changed {
+			_ = t.saveRequests(ctx, records)
+		}
+	}()
+	for i, w := range due {
+		if i == branchChecksPerPass {
+			return
+		}
+		k := w.Target.Key()
+		rec := records[k]
+		gen, result, reason := t.branchGeneration(ctx, w.Target, rec.Generation)
+		switch result {
+		case branchFailed:
+			rec.BranchFailures++
+			rec.BranchNext = now.Add(t.Responder.Backoff(rec.BranchFailures)).Unix()
+			rec.BranchReason = fmt.Sprintf("PR を読めなかった（%d 回目）: %s", rec.BranchFailures, reason)
+			records[k], changed = rec, true
+			// GitHub is likely down for every target.
+			return
+		case branchOpen:
+			rec.BranchFailures = 0
+			rec.BranchNext = now.Add(branchOpenWait).Unix()
+			rec.BranchReason = "開いた PR がある: " + reason
+			records[k], changed = rec, true
+			continue
+		}
+		rec.BranchFailures, rec.BranchNext, rec.BranchReason = 0, 0, ""
+		rec.Generation = gen
+		records[k] = rec
+		w.Branch = responder.BranchName(w.Target, gen)
+		t.Responder.Prepare(now, w, records)
+		if err := t.saveRequests(ctx, records); err != nil {
+			t.Log.Error(err, "the attempt could not be saved; not sending it", "target", k)
+			changed = false
+			return
+		}
+		t.Responder.Deliver(ctx, now, w, records)
+		changed = true
+		return
+	}
+}
+
+// saveRequests makes records the state's requests and saves the state at
+// once. If it cannot be saved, the requests are left as they were.
+func (t *Tracker) saveRequests(ctx context.Context, records map[string]state.Request) error {
 	t.mu.Lock()
-	t.state.Requests = records
+	prev := t.state.Requests
+	t.state.Requests = cloneRequests(records)
 	t.stateDirty = true
 	t.mu.Unlock()
-	// A request sent must not be forgotten by a restart, or it would be
-	// sent again.
-	t.saveState(ctx)
+	if err := t.saveState(ctx); err != nil {
+		t.mu.Lock()
+		t.state.Requests = prev
+		t.mu.Unlock()
+		return err
+	}
+	return nil
 }
+
+// What reading a branch's pull requests found.
+const (
+	branchFree = iota
+	branchOpen
+	branchFailed
+)
 
 // branchGeneration finds the branch to name for a target, starting at gen
 // (契約 H, ADR 0017): a branch with an open pull request is not asked about
-// (false), and one whose pull requests were all merged or closed gives way
-// to the next generation. The source repository and the manifest
-// repositories are looked at. A read that fails asks nothing this time.
-func (t *Tracker) branchGeneration(ctx context.Context, target responder.Target, gen int) (int, bool) {
+// (branchOpen, with its URL), and one whose pull requests were all merged or
+// closed gives way to the next generation. The source repository and the
+// manifest repositories are looked at. A read that fails is branchFailed,
+// with the error.
+func (t *Tracker) branchGeneration(ctx context.Context, target responder.Target, gen int) (int, int, string) {
 	var repos []string
 	if target.Type == "source" {
 		repos = append(repos, target.Repository)
@@ -505,23 +587,23 @@ func (t *Tracker) branchGeneration(ctx context.Context, target responder.Target,
 				if t.Metrics != nil {
 					t.Metrics.SyncErrors.WithLabelValues(syncTargetPullRequests).Inc()
 				}
-				return 0, false
+				return 0, branchFailed, responder.Summary([]string{err.Error()})
 			}
 			for _, p := range prs {
 				if p.State == github.StateOpen {
 					t.Log.Info("the target's branch has an open pull request; not asking", "target", target.Key(), "pr", p.URL)
-					return 0, false
+					return 0, branchOpen, p.URL
 				}
 				used = true
 			}
 		}
 		if !used {
-			return gen, true
+			return gen, branchFree, ""
 		}
 		gen++
 	}
 	t.Log.Info("every branch name tried was used; not asking", "target", target.Key(), "generation", gen)
-	return 0, false
+	return 0, branchFailed, fmt.Sprintf("branch の名前を %d 世代まで使い切った", maxGenerations)
 }
 
 // digestRequests are the requests whose state changed since the last digest.

@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-logr/logr"
 
+	"github.com/yuanying/vuln-tracker/internal/github"
 	"github.com/yuanying/vuln-tracker/internal/state"
 )
 
@@ -81,8 +82,33 @@ func Busy(records map[string]state.Request) (string, bool) {
 	return "", false
 }
 
-// Send asks about one target and records it in place.
+// States the tracker gives a request of its own, besides "error" and
+// "timeout" (ADR 0017).
+const (
+	// StateSending: the attempt was saved and is being sent. Found after a
+	// restart, it may or may not have been delivered.
+	StateSending = "sending"
+	// StateUnsure: sending failed in a way that may have delivered it.
+	StateUnsure = "unsure"
+)
+
+// UnsureWait is how long a request that may have been delivered is given
+// before the target is looked at again: vuln-responder's time limit for one
+// task (taskTimeLimit, 60 minutes). After it, the branch is looked at before
+// asking again (ADR 0017).
+const UnsureWait = 60 * time.Minute
+
+// Send prepares and delivers a request in one go.
 func (r *Requester) Send(ctx context.Context, now time.Time, w Wanted, records map[string]state.Request) {
+	r.Prepare(now, w, records)
+	r.Deliver(ctx, now, w, records)
+}
+
+// Prepare records a new attempt for w without sending it: its ID, the
+// findings, the branch and the time. The caller saves the records before
+// Deliver, so that a restart knows the attempt may have gone out and does
+// not send it again at once (ADR 0017).
+func (r *Requester) Prepare(now time.Time, w Wanted, records map[string]state.Request) {
 	k := w.Target.Key()
 	rec := records[k]
 	rec.TargetType, rec.Target, rec.Branch = w.Target.Type, w.Target.Name(), w.Branch
@@ -98,25 +124,43 @@ func (r *Requester) Send(ctx context.Context, now time.Time, w Wanted, records m
 	rec.Asked = nil
 	rec.PR, rec.Summary, rec.TaskID = "", "", ""
 	rec.Outcome, rec.Turn, rec.Reason, rec.RenovateBranch, rec.RepliedAt = "", "", "", "", 0
+	rec.AttemptID, rec.State = messageID(), StateSending
 	rec.SentAt, rec.UpdatedAt = now.Unix(), now.Unix()
+	rec.NextAttempt = now.Add(UnsureWait).Unix()
+	records[k] = rec
+}
 
+// Deliver sends the attempt Prepare recorded and records how it went.
+func (r *Requester) Deliver(ctx context.Context, now time.Time, w Wanted, records map[string]state.Request) {
+	k := w.Target.Key()
+	rec := records[k]
 	text, data := Build(w, r.Mode, r.DashboardURL)
-	task, err := r.Client.Send(ctx, Message{ContextID: rec.ContextID, Text: text, Data: data})
+	task, err := r.Client.Send(ctx, Message{MessageID: rec.AttemptID, ContextID: rec.ContextID, Text: text, Data: data})
 	var rpcErr *RPCError
 	if err != nil && rec.ContextID != "" && errors.As(err, &rpcErr) {
 		// vuln-responder numbers contexts and forgets unused ones; start
-		// a new one.
+		// a new one. The first message was refused, so this is the same
+		// attempt.
 		r.Log.Info("vuln-responder refused the target's context; starting a new one", "target", k, "contextId", rec.ContextID, "error", err.Error())
-		task, err = r.Client.Send(ctx, Message{Text: text, Data: data})
+		task, err = r.Client.Send(ctx, Message{MessageID: rec.AttemptID + "-1", Text: text, Data: data})
 	}
-	if err != nil {
+	var unsure *UncertainError
+	switch {
+	case errors.As(err, &unsure):
+		r.Log.Error(err, "asking vuln-responder; it may have been delivered, so the target waits before it is looked at again", "target", k, "attempt", rec.AttemptID)
+		rec.Reason = Summary([]string{err.Error()})
+		rec = r.fail(rec, now, StateUnsure)
+		rec.NextAttempt = max(rec.NextAttempt, now.Add(UnsureWait).Unix())
+		records[k] = rec
+		return
+	case err != nil:
 		r.Log.Error(err, "asking vuln-responder", "target", k)
 		rec.Reason = Summary([]string{err.Error()})
 		records[k] = r.fail(rec, now, "error")
 		return
 	}
-	r.Log.Info("asked vuln-responder", "target", k, "task", task.ID, "contextId", task.ContextID, "branch", w.Branch, "findings", len(rec.Sending))
-	rec.TaskID, rec.ContextID, rec.State = task.ID, task.ContextID, task.State
+	r.Log.Info("asked vuln-responder", "target", k, "task", task.ID, "contextId", task.ContextID, "branch", w.Branch, "attempt", rec.AttemptID, "findings", len(rec.Sending))
+	rec.TaskID, rec.ContextID, rec.State, rec.NextAttempt = task.ID, task.ContextID, task.State, 0
 	records[k] = r.settle(rec, now, task)
 }
 
@@ -186,11 +230,13 @@ func (r *Requester) settle(rec state.Request, now time.Time, task Task) state.Re
 func (r *Requester) fail(rec state.Request, now time.Time, st string) state.Request {
 	rec.State, rec.UpdatedAt = st, now.Unix()
 	rec.Attempts++
-	rec.NextAttempt = now.Add(r.backoff(rec.Attempts)).Unix()
+	rec.NextAttempt = now.Add(r.Backoff(rec.Attempts)).Unix()
 	return rec
 }
 
-func (r *Requester) backoff(attempts int) time.Duration {
+// Backoff is the wait after the given number of failures in a row: from
+// BackoffBase, doubling, up to MaxBackoff.
+func (r *Requester) Backoff(attempts int) time.Duration {
 	limit := r.MaxBackoff
 	if limit <= 0 {
 		limit = DefaultMaxBackoff
@@ -204,11 +250,15 @@ func (r *Requester) backoff(attempts int) time.Duration {
 
 var pullRequestRE = regexp.MustCompile(`https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+`)
 
-// PullRequestURL is the first GitHub pull request named in the reply.
+// PullRequestURL is the first GitHub pull request named in the reply. A URL
+// is taken only if github.ParsePullRequestURL reads it, the same check the
+// tracker reads the pull request with, so a number below 1 is not one.
 func PullRequestURL(texts []string) string {
 	for _, t := range texts {
-		if u := pullRequestRE.FindString(t); u != "" {
-			return u
+		for _, u := range pullRequestRE.FindAllString(t, -1) {
+			if _, _, ok := github.ParsePullRequestURL(u); ok {
+				return u
+			}
 		}
 	}
 	return ""

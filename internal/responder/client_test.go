@@ -212,3 +212,35 @@ func TestClientErrors(t *testing.T) {
 		t.Error("a request went out without a token")
 	}
 }
+
+// A failure that may have delivered the message is told from one that
+// certainly did not, so the first is not sent again at once (ADR 0017).
+func TestClientTellsAnUncertainFailure(t *testing.T) {
+	tf := tokenFile(t, "tok")
+	for _, tc := range []struct {
+		name      string
+		handler   http.HandlerFunc
+		uncertain bool
+	}{
+		{"503", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }, false},
+		{"A2A error", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad"}}`))
+		}, false},
+		{"gateway timeout", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusGatewayTimeout) }, true},
+		{"connection closed", func(w http.ResponseWriter, _ *http.Request) {
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			_ = conn.Close()
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hs := httptest.NewServer(tc.handler)
+			defer hs.Close()
+			c := &Client{URL: hs.URL, TokenFile: tf}
+			_, err := c.Send(context.Background(), Message{Text: "x"})
+			var u *UncertainError
+			if err == nil || errors.As(err, &u) != tc.uncertain {
+				t.Errorf("err = %v, uncertain = %v; want uncertain %v", err, errors.As(err, &u), tc.uncertain)
+			}
+		})
+	}
+}

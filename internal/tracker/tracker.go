@@ -280,36 +280,37 @@ func (t *Tracker) EvaluateOnce(ctx context.Context) {
 	}
 
 	if save {
-		t.saveState(ctx)
+		_ = t.saveState(ctx) // logged; retried with the next save
 	}
 }
 
-func (t *Tracker) saveState(ctx context.Context) {
+func (t *Tracker) saveState(ctx context.Context) error {
 	t.mu.Lock()
 	if !t.stateDirty {
 		t.mu.Unlock()
-		return
+		return nil
 	}
 	b, err := state.Encode(t.state)
 	t.mu.Unlock()
 	if err != nil {
 		t.Log.Error(err, "encoding the state")
-		return
+		return err
 	}
 	// Save a copy, so the evaluation can go on while it is written.
 	snap, err := state.Decode(b)
 	if err != nil {
 		t.Log.Error(err, "copying the state")
-		return
+		return err
 	}
 	if err := t.Store.Save(ctx, snap); err != nil {
 		t.Log.Error(err, "saving the state")
-		return
+		return err
 	}
 	t.mu.Lock()
 	t.stateDirty = false
 	t.lastSave = t.now()
 	t.mu.Unlock()
+	return nil
 }
 
 // SyncOnce reads the repositories when their interval has passed, and
@@ -787,7 +788,7 @@ func (t *Tracker) DigestOnce(ctx context.Context) {
 	if t.Metrics != nil {
 		t.Metrics.DigestSent.Set(float64(now.Unix()))
 	}
-	t.saveState(ctx)
+	_ = t.saveState(ctx) // logged; retried with the next save
 }
 
 // NeedLeaderElection keeps the tracker to the leader when leader election is
@@ -837,7 +838,7 @@ func (t *Tracker) Start(ctx context.Context) error {
 	<-ctx.Done()
 	wg.Wait()
 	// One last write, so a restart loses as little as possible.
-	t.saveState(context.WithoutCancel(ctx))
+	_ = t.saveState(context.WithoutCancel(ctx)) // logged; retried with the next save
 	return nil
 }
 
