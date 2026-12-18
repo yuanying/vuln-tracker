@@ -300,3 +300,44 @@ func TestConfigMapStoreRecoversAfterAnOutage(t *testing.T) {
 		t.Errorf("C is not in the ConfigMap: %+v", got)
 	}
 }
+
+// A write that timed out, was not there when read back, and was made later
+// is still known for this tracker's own: saving goes on (ADR 0017).
+func TestConfigMapStoreKnowsAWriteMadeLate(t *testing.T) {
+	ctx := context.Background()
+	timeouts := 0
+	var late client.Object
+	c := fake.NewClientBuilder().WithScheme(scheme()).WithInterceptorFuncs(interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if timeouts > 0 {
+				timeouts--
+				if late == nil {
+					late = obj.DeepCopyObject().(client.Object)
+				}
+				return errors.New("context deadline exceeded")
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+	}).Build()
+	st := &ConfigMapStore{Client: c, Namespace: "ns", Name: "st"}
+	s := New()
+	if err := st.Save(ctx, s); err != nil { // A
+		t.Fatal(err)
+	}
+	s.Observe(t0, []string{"a|CVE-1"})
+	timeouts = 2
+	if err := st.Save(ctx, s); err == nil { // B times out; read back, A is there
+		t.Fatal("B reported saved")
+	}
+	if err := c.Update(ctx, late); err != nil { // B is made late
+		t.Fatal(err)
+	}
+	s.Observe(t0.Add(time.Hour), []string{"a|CVE-1", "c|CVE-3"})
+	if err := st.Save(ctx, s); err != nil { // C
+		t.Fatalf("saving after B was made late: %v", err)
+	}
+	got, _ := (&ConfigMapStore{Client: c, Namespace: "ns", Name: "st"}).Load(ctx)
+	if _, ok := got.Seen["c|CVE-3"]; !ok {
+		t.Errorf("C is not in the ConfigMap: %+v", got)
+	}
+}

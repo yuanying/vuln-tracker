@@ -30,12 +30,19 @@ type ConfigMapStore struct {
 	exists          bool
 	// confirmed is the content last read, or last known written.
 	confirmed []byte
-	// unsure holds the contents of writes whose result is not known
-	// since confirmed, while it is not; nothing is written until the
-	// ConfigMap is read back and found to hold confirmed or one of them
-	// (ADR 0017). As no write goes out while unsure, there are at most
-	// two.
-	unsure [][]byte
+	// unsure are the writes whose result is not known (ADR 0017). Each
+	// is kept until the ConfigMap is read holding it (it was made), or
+	// holding something else at a resourceVersion other than the one it
+	// was based on (it can no longer be made). Reading the version it
+	// was based on settles nothing: it may still be made late.
+	unsure []write
+}
+
+// write is one Create or Update: its content, and the resourceVersion it
+// was based on ("" for a Create).
+type write struct {
+	content []byte
+	base    string
 }
 
 // Load reads the state. A missing ConfigMap is an empty state. A ConfigMap
@@ -91,7 +98,11 @@ func (s *ConfigMapStore) Save(ctx context.Context, st *State) error {
 		if werr == nil {
 			return nil
 		}
-		s.unsure = append(s.unsure, b)
+		base := ""
+		if s.exists {
+			base = s.resourceVersion
+		}
+		s.unsure = append(s.unsure, write{content: b, base: base})
 		done, err := s.readBack(ctx, b)
 		if err != nil {
 			return fmt.Errorf("%w; reading it back: %w", werr, err)
@@ -128,23 +139,30 @@ func (s *ConfigMapStore) write(ctx context.Context, b []byte) error {
 }
 
 // readBack reads the ConfigMap while the result of a write is not known,
-// and tells whether it already holds b. On an error the store stays unsure.
+// and tells whether it already holds b. A ConfigMap holding what this store
+// last confirmed, or a write it is unsure of, is its own; anything else is
+// someone else's and is not written over. On an error the store stays
+// unsure.
 func (s *ConfigMapStore) readBack(ctx context.Context, b []byte) (bool, error) {
 	var cm corev1.ConfigMap
 	err := s.Client.Get(ctx, client.ObjectKey{Namespace: s.Namespace, Name: s.Name}, &cm)
 	if apierrors.IsNotFound(err) {
-		s.exists, s.confirmed, s.unsure = false, nil, nil
+		// Only a Create may still be made.
+		s.exists, s.confirmed = false, nil
+		s.unsure = slices.DeleteFunc(s.unsure, func(w write) bool { return w.base != "" })
 		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("reading ConfigMap %s/%s back: %w", s.Namespace, s.Name, err)
 	}
 	got := cm.BinaryData[DataKey]
-	same := func(o []byte) bool { return bytes.Equal(o, got) }
-	if !same(s.confirmed) && !slices.ContainsFunc(s.unsure, same) {
+	made := func(w write) bool { return bytes.Equal(w.content, got) }
+	if !bytes.Equal(got, s.confirmed) && !slices.ContainsFunc(s.unsure, made) {
 		return false, fmt.Errorf("ConfigMap %s/%s holds a state this tracker did not write (resourceVersion %s); not overwriting it", s.Namespace, s.Name, cm.ResourceVersion)
 	}
-	s.exists, s.resourceVersion = true, cm.ResourceVersion
-	s.confirmed, s.unsure = got, nil
+	// A write still based on this version may yet be made; any other
+	// was made, or can no longer be.
+	s.unsure = slices.DeleteFunc(s.unsure, func(w write) bool { return made(w) || w.base != cm.ResourceVersion })
+	s.exists, s.resourceVersion, s.confirmed = true, cm.ResourceVersion, got
 	return bytes.Equal(got, b), nil
 }
