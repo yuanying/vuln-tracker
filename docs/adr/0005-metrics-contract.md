@@ -1,7 +1,7 @@
 # 0005. メトリクスの契約: 発見ごとの系列と、段階ごとの件数
 
 - Date: 2026-10-27
-- Status: Accepted（2026-10-29・2026-11-17 に系列を足した。末尾の追記）
+- Status: Accepted（2026-10-29・2026-11-17・2026-12-17 に系列を足した。末尾の追記）
 
 ## Context
 
@@ -108,6 +108,7 @@ count by (image) (
 | 対応先不明 | `vuln_tracker_image_info{source=""}` |
 | 候補の様子 | `vuln_tracker_candidate_info` |
 | vuln-responder への依頼 | `vuln_tracker_responder_request_info`。`state` で失敗（`failed`・`rejected`・`error`・`timeout`）を拾える |
+| 誰の番か（2026-12-17） | `vuln_tracker_finding_turn`・`vuln_tracker_finding_turn_since_timestamp_seconds` |
 
 ### 追記（2026-10-29、ADR 0014）
 
@@ -128,6 +129,26 @@ vuln-responder が直せない自作のソースのリポジトリの系列を�
 
 `vuln_tracker_sync_timestamp_seconds` と `vuln_tracker_sync_errors_total` の `target` に `repositories` を加える。
 ソースのリポジトリがアーカイブ済みかの読みである。github-writer.json が読めないときは `vex` に数える（`security/image-sources.yaml` と同じ）。
+
+既存の系列とラベルは変えない。
+
+### 追記（2026-12-17、ADR 0017）
+
+発見ごとの「誰の番か」と、集計役が生きていることを示す系列を足す（タスクの契約 H。名前は fleet-infra の PrometheusRule との契約）。
+
+| 名前 | 種類 | ラベル | 値 |
+|---|---|---|---|
+| `vuln_tracker_finding_turn` | gauge | `image`・`vulnerability_id`・`package`・`who`（`responder`・`user`・`upstream`・`automation`・`unknown`） | 1。`--responder-severities`（既定 `CRITICAL`）の、解決していない発見ごとに 1 系列 |
+| `vuln_tracker_finding_turn_since_timestamp_seconds` | gauge | 上と同じ | その `who` の番になった時刻（unix 秒） |
+| `vuln_tracker_reconcile_timestamp_seconds` | gauge | | 追う発見すべての番を最後に決め終えた時刻（unix 秒）。リポジトリとレジストリを読み終える前は進まない |
+| `vuln_tracker_scan_success_timestamp_seconds` | gauge | | 候補のスキャンに最後に成功した時刻（unix 秒） |
+
+- `vuln_tracker_finding_turn` は digest を持たない。同じ image の版が 2 つ動いていて番が違うときは、`responder`・`automation`・`unknown`・`user`・`upstream` の順に先のものを出す
+- 解決した発見（本番の新しいスキャンに無い、VEX が `not_affected`・`fixed`）は系列を出さない。`who` に `none` は出ない
+- 本番の image が替わり、新しい版のスキャンがまだ無い発見は、`unknown` で 1 日まで残る
+- `vuln_tracker_responder_request_info` は残し、意味も変えない。返事の塊が読めないときも `state` は Task の状態のままである
+- 候補が 1 つも無い（スキャンするものが無い）間は、`vuln_tracker_scan_success_timestamp_seconds` は進まない。スキャンの停止のアラートは、
+  候補があるのに進まないことを見る式にする
 
 既存の系列とラベルは変えない。
 

@@ -69,15 +69,6 @@ func (f *fakeA2A) finish(id, state string, texts ...string) {
 	f.tasks[id].Texts = texts
 }
 
-func (f *fakeA2A) lastData(t *testing.T) Payload {
-	t.Helper()
-	p, ok := f.sent[len(f.sent)-1].Data.(Payload)
-	if !ok {
-		t.Fatalf("data part is %T", f.sent[len(f.sent)-1].Data)
-	}
-	return p
-}
-
 func finding(image, id, pkg, digest string) Finding {
 	return Finding{
 		VulnerabilityID: id, Severity: "CRITICAL", Package: pkg, InstalledVersion: "1.0", FixedVersion: "1.1",
@@ -106,267 +97,269 @@ func newRequester(f *fakeA2A) *Requester {
 	return &Requester{Client: f, Mode: "vex-only", DashboardURL: "https://grafana.example/d/vuln", TaskTimeout: 3 * time.Hour, Log: logr.Discard()}
 }
 
-func TestStepNothingWanted(t *testing.T) {
-	f := newFake()
-	r := newRequester(f)
-	recs := map[string]state.Request{}
-	if r.Step(context.Background(), t0, nil, recs) {
-		t.Error("changed with nothing wanted")
-	}
-	if len(f.sent) != 0 || len(recs) != 0 {
-		t.Errorf("sent %v, records %v", f.sent, recs)
-	}
+// reply is a reply that ends with the result block (契約 H).
+func reply(summary string, block ...string) string {
+	return summary + "\n\n" + ResultHeader + "\n" + strings.Join(block, "\n")
 }
 
-func TestStepOneAtATimeAndDedup(t *testing.T) {
+// One request runs at a time; its task is followed until it ends, and the
+// result block of the reply is recorded (ADR 0017).
+func TestSendPollAndRecordTheResult(t *testing.T) {
 	ctx := context.Background()
 	f := newFake()
 	r := newRequester(f)
 	recs := map[string]state.Request{}
-	cve1 := finding(hshelfImage, "CVE-1", "json", "sha256:aa")
-	wanted := []Wanted{
-		longhornWanted(finding("index.docker.io/longhornio/longhorn-engine", "CVE-9", "openssl", "sha256:ff")),
-		hshelfWanted(cve1),
-	}
-
-	// The first target by name is sent.
-	if !r.Step(ctx, t0, wanted, recs) {
-		t.Fatal("no change after sending")
-	}
-	if len(f.sent) != 1 {
-		t.Fatalf("sent %d", len(f.sent))
-	}
-	if p := f.lastData(t); p.Target.Image == nil || *p.Target.Image != "index.docker.io/longhornio/longhorn-engine" {
-		t.Errorf("first request went to %+v", p.Target)
-	}
-	img := recs["image:index.docker.io/longhornio/longhorn-engine"]
-	if img.TaskID != "task-1" || img.ContextID != "ctx-1" || img.State != "submitted" || img.SentAt != t0.Unix() {
-		t.Errorf("record = %+v", img)
-	}
-
-	// While it runs, nothing else is sent; the task is looked at.
-	f.tasks["task-1"].State = "working"
-	r.Step(ctx, t0.Add(time.Minute), wanted, recs)
-	if len(f.sent) != 1 || len(f.gets) != 1 {
-		t.Fatalf("sent %d, got %d", len(f.sent), len(f.gets))
-	}
-	if recs["image:index.docker.io/longhornio/longhorn-engine"].State != "working" {
-		t.Error("the state did not follow the task")
-	}
-
-	// Once it is done, the next target goes out.
-	f.finish("task-1", "completed", "注釈の PR を出した: https://github.com/yuanying/fleet-infra/pull/240")
-	r.Step(ctx, t0.Add(2*time.Minute), wanted, recs)
-	img = recs["image:index.docker.io/longhornio/longhorn-engine"]
-	if img.State != "completed" || img.PR != "https://github.com/yuanying/fleet-infra/pull/240" || !slices.Equal(img.Asked, []string{"index.docker.io/longhornio/longhorn-engine|CVE-9|openssl|sha256:ff"}) {
-		t.Errorf("completed record = %+v", img)
-	}
-	if img.Summary != "注釈の PR を出した: https://github.com/yuanying/fleet-infra/pull/240" {
-		t.Errorf("summary = %q", img.Summary)
-	}
-	if len(f.sent) != 1 {
-		t.Fatal("finishing a task and sending the next happen on separate steps")
-	}
-	r.Step(ctx, t0.Add(3*time.Minute), wanted, recs)
-	if len(f.sent) != 2 {
-		t.Fatalf("the second target was not sent")
-	}
-	f.finish("task-2", "completed", "判断できなかった。理由: ...")
-	r.Step(ctx, t0.Add(4*time.Minute), wanted, recs)
-	src := recs["source:yuanying/hshelf"]
-	if src.State != "completed" || src.PR != "" {
-		t.Errorf("record = %+v", src)
-	}
-
-	// The same findings in the same digest are not asked again.
-	for i := range 3 {
-		r.Step(ctx, t0.Add(time.Duration(5+i)*time.Minute), wanted, recs)
-	}
-	if len(f.sent) != 2 {
-		t.Fatalf("asked again for the same findings: %d", len(f.sent))
-	}
-
-	// The same vulnerability and package in a new digest, still without an
-	// annotation, is asked again in the same context: the annotation did not
-	// reach the new version (ADR 0009).
-	moved := []Wanted{hshelfWanted(finding(hshelfImage, "CVE-1", "json", "sha256:bb"))}
-	r.Step(ctx, t0.Add(8*time.Minute), moved, recs)
-	if len(f.sent) != 3 {
-		t.Fatalf("the new digest was not asked for: sent %d", len(f.sent))
-	}
-	if f.sent[2].ContextID != "ctx-2" {
-		t.Errorf("contextId = %q, want the target's own", f.sent[2].ContextID)
-	}
-	if p := f.lastData(t); len(p.Findings) != 1 || p.Findings[0].Digest != "sha256:bb" {
-		t.Errorf("findings = %+v", p.Findings)
-	}
-	f.finish("task-3", "completed", "VEX の PR: https://github.com/yuanying/fleet-infra/pull/241")
-	r.Step(ctx, t0.Add(9*time.Minute), moved, recs)
-	if src := recs["source:yuanying/hshelf"]; !slices.Equal(src.Asked, []string{hshelfImage + "|CVE-1|json|sha256:aa", hshelfImage + "|CVE-1|json|sha256:bb"}) {
-		t.Errorf("asked = %v", src.Asked)
-	}
-
-	// A new finding asks again, with every finding of the target, in the
-	// same context.
-	grown := []Wanted{hshelfWanted(cve1, finding(hshelfImage, "CVE-2", "openssl", "sha256:aa"))}
-	r.Step(ctx, t0.Add(10*time.Minute), grown, recs)
-	if len(f.sent) != 4 {
-		t.Fatal("a new finding was not asked for")
-	}
-	if f.sent[3].ContextID != "ctx-2" {
-		t.Errorf("contextId = %q, want the target's own", f.sent[3].ContextID)
-	}
-	if p := f.lastData(t); len(p.Findings) != 2 {
-		t.Errorf("findings = %+v", p.Findings)
-	}
-	if src := recs["source:yuanying/hshelf"]; src.PR != "" || src.Summary != "" || src.State != "submitted" {
-		t.Errorf("a new request starts afresh: %+v", src)
-	}
-}
-
-func TestStepRetries(t *testing.T) {
-	ctx := context.Background()
-	f := newFake()
-	f.sendErr = errors.New("connection refused")
-	r := newRequester(f)
-	recs := map[string]state.Request{}
-	wanted := []Wanted{hshelfWanted(finding(hshelfImage, "CVE-1", "json", "sha256:aa"))}
 	const key = "source:yuanying/hshelf"
+	w := hshelfWanted(finding(hshelfImage, "CVE-1", "json", "sha256:aa"))
+	w.Branch = "vuln-responder/src-yuanying-hshelf"
 
-	clock := t0
-	r.Step(ctx, clock, wanted, recs)
+	r.Send(ctx, t0, w, recs)
 	rec := recs[key]
-	if rec.State != "error" || rec.Attempts != 1 || rec.NextAttempt != clock.Add(10*time.Minute).Unix() {
+	if rec.TaskID != "task-1" || rec.ContextID != "ctx-1" || rec.State != "submitted" || rec.SentAt != t0.Unix() || rec.Branch != w.Branch {
 		t.Fatalf("record = %+v", rec)
 	}
-	// Not before the backoff.
-	r.Step(ctx, clock.Add(9*time.Minute), wanted, recs)
-	if len(f.sent) != 1 {
-		t.Fatal("retried before the backoff")
+	if k, busy := Busy(recs); !busy || k != key {
+		t.Fatalf("Busy = %q, %v", k, busy)
 	}
-	// The backoff doubles: 10, 20, 40, 80 minutes, and the fifth failure
-	// gives up.
-	for i, wait := range []time.Duration{10 * time.Minute, 20 * time.Minute, 40 * time.Minute, 80 * time.Minute} {
-		clock = clock.Add(wait)
-		r.Step(ctx, clock, wanted, recs)
-		if len(f.sent) != i+2 {
-			t.Fatalf("attempt %d was not made", i+2)
-		}
+
+	f.tasks["task-1"].State = "working"
+	if !r.Poll(ctx, t0.Add(time.Minute), key, recs) || recs[key].State != "working" {
+		t.Fatalf("the state did not follow the task: %+v", recs[key])
 	}
+
+	f.finish("task-1", "completed", reply("係が PR を出せなかった。scripts/ は書けない。",
+		"outcome: waiting", "turn: user", "reason: scripts/update-longhorn.sh は書ける範囲の外"))
+	r.Poll(ctx, t0.Add(2*time.Minute), key, recs)
 	rec = recs[key]
-	if rec.State != "error" || rec.Attempts != 0 || !slices.Equal(rec.Asked, []string{hshelfImage + "|CVE-1|json|sha256:aa"}) {
-		t.Errorf("after giving up: %+v", rec)
+	if rec.State != "completed" || rec.Outcome != "waiting" || rec.Turn != "user" ||
+		rec.Reason != "scripts/update-longhorn.sh は書ける範囲の外" || rec.RepliedAt != t0.Add(2*time.Minute).Unix() || rec.Attempts != 0 {
+		t.Errorf("record = %+v", rec)
 	}
-	f.sendErr = nil
-	r.Step(ctx, clock.Add(24*time.Hour), wanted, recs)
-	if len(f.sent) != 5 {
-		t.Error("asked again after giving up on the same findings")
+	if _, busy := Busy(recs); busy {
+		t.Error("still busy after the task ended")
 	}
 }
 
-func TestStepTaskFailures(t *testing.T) {
+// A reply without the result block, or with an outcome nobody knows, is a
+// failure and is retried, not taken as done (契約 H).
+func TestUnreadableReplyIsAFailure(t *testing.T) {
 	ctx := context.Background()
-	wanted := []Wanted{hshelfWanted(finding(hshelfImage, "CVE-1", "json", "sha256:aa"))}
 	const key = "source:yuanying/hshelf"
-
 	for _, tc := range []struct {
-		state   string
-		retried bool
+		name  string
+		texts []string
 	}{
-		{"failed", true},
-		{"rejected", true},
-		{"canceled", false},
+		{"no block", []string{"VEX を書いた。https://github.com/yuanying/fleet-infra/pull/240"}},
+		{"unknown outcome", []string{reply("終わった", "outcome: done")}},
+		{"failed", []string{reply("github-writer が落ちていた", "outcome: failed", "reason: 503")}},
 	} {
-		t.Run(tc.state, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			f := newFake()
 			r := newRequester(f)
 			recs := map[string]state.Request{}
-			r.Step(ctx, t0, wanted, recs)
-			f.finish("task-1", tc.state)
-			r.Step(ctx, t0.Add(time.Minute), wanted, recs)
-			if got := recs[key].State; got != tc.state {
-				t.Errorf("state = %q", got)
-			}
-			r.Step(ctx, t0.Add(time.Hour), wanted, recs)
-			if retried := len(f.sent) == 2; retried != tc.retried {
-				t.Errorf("retried = %v, want %v", retried, tc.retried)
+			r.Send(ctx, t0, hshelfWanted(finding(hshelfImage, "CVE-1", "json", "sha256:aa")), recs)
+			f.finish("task-1", "completed", tc.texts...)
+			r.Poll(ctx, t0.Add(time.Minute), key, recs)
+			rec := recs[key]
+			if rec.Outcome != OutcomeFailed || rec.Attempts != 1 || rec.NextAttempt != t0.Add(time.Minute+BackoffBase).Unix() {
+				t.Errorf("record = %+v", rec)
 			}
 		})
 	}
 }
 
-func TestStepTimeout(t *testing.T) {
+// Failures never give up: the wait doubles from 10 minutes and stops
+// growing at the limit (ADR 0017).
+func TestFailuresBackOffUpToTheLimit(t *testing.T) {
 	ctx := context.Background()
 	f := newFake()
+	f.sendErr = errors.New("503 Service Unavailable")
 	r := newRequester(f)
+	r.MaxBackoff = 24 * time.Hour
 	recs := map[string]state.Request{}
-	wanted := []Wanted{hshelfWanted(finding(hshelfImage, "CVE-1", "json", "sha256:aa"))}
-	r.Step(ctx, t0, wanted, recs)
-	f.tasks["task-1"].State = "working"
-	r.Step(ctx, t0.Add(2*time.Hour), wanted, recs)
-	if recs["source:yuanying/hshelf"].State != "working" {
-		t.Fatal("gave up before the time limit")
+	const key = "source:yuanying/hshelf"
+	w := hshelfWanted(finding(hshelfImage, "CVE-1", "json", "sha256:aa"))
+
+	clock := t0
+	var waits []time.Duration
+	for range 10 {
+		r.Send(ctx, clock, w, recs)
+		next := time.Unix(recs[key].NextAttempt, 0)
+		waits = append(waits, next.Sub(clock))
+		clock = next
 	}
-	r.Step(ctx, t0.Add(3*time.Hour+time.Second), wanted, recs)
-	rec := recs["source:yuanying/hshelf"]
-	if rec.State != "timeout" || rec.Attempts != 1 {
+	want := []time.Duration{10 * time.Minute, 20 * time.Minute, 40 * time.Minute, 80 * time.Minute, 160 * time.Minute,
+		320 * time.Minute, 640 * time.Minute, 1280 * time.Minute, 24 * time.Hour, 24 * time.Hour}
+	if !slices.Equal(waits, want) {
+		t.Errorf("waits = %v, want %v", waits, want)
+	}
+	if rec := recs[key]; rec.State != "error" || rec.Attempts != 10 {
+		t.Errorf("record = %+v", rec)
+	}
+
+	// The next answer clears the failures.
+	f.sendErr = nil
+	r.Send(ctx, clock, w, recs)
+	f.finish("task-1", "completed", reply("PR を出した", "outcome: pr", "pr: https://github.com/yuanying/hshelf/pull/3"))
+	r.Poll(ctx, clock.Add(time.Minute), key, recs)
+	if rec := recs[key]; rec.Attempts != 0 || rec.NextAttempt != 0 || rec.PR != "https://github.com/yuanying/hshelf/pull/3" {
 		t.Errorf("record = %+v", rec)
 	}
 }
 
-func TestStepLostTask(t *testing.T) {
+// A send that may have reached vuln-responder is not taken for refused: the
+// target waits for vuln-responder's time limit, and the message carries the
+// attempt's ID, saved before it went out (ADR 0017).
+func TestUncertainSendWaitsForTheTaskTimeLimit(t *testing.T) {
+	f := newFake()
+	f.sendErr = &UncertainError{errors.New("connection reset by peer")}
+	r := newRequester(f)
+	recs := map[string]state.Request{}
+	const key = "source:yuanying/hshelf"
+	w := hshelfWanted(finding(hshelfImage, "CVE-1", "json", "sha256:aa"))
+
+	r.Prepare(t0, w, recs)
+	prepared := recs[key]
+	if prepared.State != StateSending || prepared.AttemptID == "" || prepared.NextAttempt != t0.Add(UnsureWait).Unix() {
+		t.Fatalf("prepared record = %+v", prepared)
+	}
+	r.Deliver(context.Background(), t0, w, recs)
+	if f.sent[0].MessageID != prepared.AttemptID {
+		t.Errorf("messageId = %q, want the attempt %q", f.sent[0].MessageID, prepared.AttemptID)
+	}
+	if rec := recs[key]; rec.State != StateUnsure || rec.NextAttempt != t0.Add(UnsureWait).Unix() {
+		t.Errorf("record = %+v, want unsure until %v", rec, t0.Add(UnsureWait))
+	}
+}
+
+func TestTaskFailures(t *testing.T) {
+	ctx := context.Background()
+	const key = "source:yuanying/hshelf"
+	for _, st := range []string{"failed", "rejected"} {
+		t.Run(st, func(t *testing.T) {
+			f := newFake()
+			r := newRequester(f)
+			recs := map[string]state.Request{}
+			r.Send(ctx, t0, hshelfWanted(finding(hshelfImage, "CVE-1", "json", "sha256:aa")), recs)
+			f.finish("task-1", st)
+			r.Poll(ctx, t0.Add(time.Minute), key, recs)
+			if rec := recs[key]; rec.State != st || rec.Attempts != 1 {
+				t.Errorf("record = %+v", rec)
+			}
+		})
+	}
+}
+
+func TestTimeout(t *testing.T) {
 	ctx := context.Background()
 	f := newFake()
 	r := newRequester(f)
 	recs := map[string]state.Request{}
-	wanted := []Wanted{hshelfWanted(finding(hshelfImage, "CVE-1", "json", "sha256:aa"))}
-	r.Step(ctx, t0, wanted, recs)
+	const key = "source:yuanying/hshelf"
+	r.Send(ctx, t0, hshelfWanted(finding(hshelfImage, "CVE-1", "json", "sha256:aa")), recs)
+	f.tasks["task-1"].State = "working"
+	r.Poll(ctx, t0.Add(2*time.Hour), key, recs)
+	if recs[key].State != "working" {
+		t.Fatal("gave up before the time limit")
+	}
+	r.Poll(ctx, t0.Add(3*time.Hour+time.Second), key, recs)
+	if rec := recs[key]; rec.State != "timeout" || rec.Attempts != 1 {
+		t.Errorf("record = %+v", rec)
+	}
+}
+
+func TestLostTask(t *testing.T) {
+	ctx := context.Background()
+	f := newFake()
+	r := newRequester(f)
+	recs := map[string]state.Request{}
+	const key = "source:yuanying/hshelf"
+	r.Send(ctx, t0, hshelfWanted(finding(hshelfImage, "CVE-1", "json", "sha256:aa")), recs)
 
 	// A network error while looking leaves the task running.
 	f.getErr = errors.New("connection reset")
-	r.Step(ctx, t0.Add(time.Minute), wanted, recs)
-	if recs["source:yuanying/hshelf"].State != "submitted" {
-		t.Errorf("a transient error ended the task: %+v", recs["source:yuanying/hshelf"])
+	r.Poll(ctx, t0.Add(time.Minute), key, recs)
+	if recs[key].State != "submitted" {
+		t.Errorf("a transient error ended the task: %+v", recs[key])
 	}
 	// The host no longer knowing the task is a failure.
 	f.getErr = nil
 	delete(f.tasks, "task-1")
-	r.Step(ctx, t0.Add(2*time.Minute), wanted, recs)
-	if rec := recs["source:yuanying/hshelf"]; rec.State != "error" || rec.Attempts != 1 {
+	r.Poll(ctx, t0.Add(2*time.Minute), key, recs)
+	if rec := recs[key]; rec.State != "error" || rec.Attempts != 1 {
 		t.Errorf("record = %+v", rec)
 	}
 }
 
 // The host numbers contexts and forgets unused ones; a context it no longer
-// knows starts a new one.
-func TestStepForgottenContext(t *testing.T) {
-	ctx := context.Background()
+// knows starts a new one. What a record of v0.5 kept as asked gives way to
+// what is sent now.
+func TestSendForgottenContext(t *testing.T) {
 	f := newFake()
 	r := newRequester(f)
 	recs := map[string]state.Request{
-		"source:yuanying/hshelf": {TargetType: "source", Target: "yuanying/hshelf", ContextID: "ctx-gone", State: "completed"},
+		"source:yuanying/hshelf": {TargetType: "source", Target: "yuanying/hshelf", ContextID: "ctx-gone", State: "completed",
+			Asked: []string{hshelfImage + "|CVE-1|json|sha256:aa"}},
 	}
-	r.Step(ctx, t0, []Wanted{hshelfWanted(finding(hshelfImage, "CVE-1", "json", "sha256:aa"))}, recs)
+	cve1 := finding(hshelfImage, "CVE-1", "json", "sha256:aa")
+	r.Send(context.Background(), t0, hshelfWanted(cve1), recs)
 	if len(f.sent) != 2 || f.sent[0].ContextID != "ctx-gone" || f.sent[1].ContextID != "" {
 		t.Fatalf("sent %+v", f.sent)
 	}
-	if rec := recs["source:yuanying/hshelf"]; rec.ContextID != "ctx-1" || rec.State != "submitted" {
+	rec := recs["source:yuanying/hshelf"]
+	if rec.ContextID != "ctx-1" || rec.State != "submitted" || rec.Asked != nil || !slices.Equal(rec.Sending, []string{cve1.Key()}) {
 		t.Errorf("record = %+v", rec)
 	}
 }
 
-func TestStepRunningTaskOfAnotherTargetBlocks(t *testing.T) {
-	// After a restart the running task is found in the records, even when its
-	// target is no longer wanted.
-	f := newFake()
-	f.tasks["task-0"] = &Task{ID: "task-0", ContextID: "ctx-0", State: "working"}
-	r := newRequester(f)
-	recs := map[string]state.Request{
-		"image:quay.io/x/y": {TargetType: "image", Target: "quay.io/x/y", ContextID: "ctx-0", TaskID: "task-0", State: "working", SentAt: t0.Unix()},
+func TestParseResult(t *testing.T) {
+	tests := []struct {
+		name  string
+		texts []string
+		want  Result
+		ok    bool
+	}{
+		{"pr", []string{reply("PR を出した", "outcome: pr", "turn: user", "pr: https://github.com/yuanying/fleet-infra/pull/494", "reason: VEX upstream")},
+			Result{Outcome: "pr", Turn: "user", PR: "https://github.com/yuanying/fleet-infra/pull/494", Reason: "VEX upstream"}, true},
+		{"renovate", []string{reply("Renovate を起こした", "outcome: renovate-kicked", "turn: automation", "renovate-branch: renovate/longhorn-1.x", "x-new: ignored")},
+			Result{Outcome: "renovate-kicked", Turn: "automation", RenovateBranch: "renovate/longhorn-1.x"}, true},
+		// The last block wins, wherever it is among the parts.
+		{"last block", []string{reply("a", "outcome: failed"), "status: " + reply("b", "outcome: waiting", "turn: someone", "reason: porkadot の版上げ")},
+			Result{Outcome: "waiting", Reason: "porkadot の版上げ"}, true},
+		{"pr from the text", []string{"https://github.com/yuanying/hshelf/pull/9 を出した\n" + ResultHeader + "\noutcome: pr"},
+			Result{Outcome: "pr", PR: "https://github.com/yuanying/hshelf/pull/9"}, true},
+		{"no block", []string{"PR を出した"}, Result{}, false},
+		// A URL the tracker cannot read a pull request from is no pull
+		// request: it would never be found merged or closed.
+		{"pull request 0", []string{reply("出した", "outcome: pr", "pr: https://github.com/yuanying/fleet-infra/pull/0")}, Result{}, false},
+		{"pr without a pull request", []string{reply("出した", "outcome: pr")}, Result{}, false},
+		{"renovate without a branch", []string{reply("起こした", "outcome: renovate-kicked")}, Result{}, false},
 	}
-	r.Step(context.Background(), t0.Add(time.Minute), []Wanted{hshelfWanted(finding(hshelfImage, "CVE-1", "json", "sha256:aa"))}, recs)
-	if len(f.sent) != 0 || !slices.Equal(f.gets, []string{"task-0"}) {
-		t.Errorf("sent %v, got %v", f.sent, f.gets)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseResult(tc.texts)
+			if (err == nil) != tc.ok || got != tc.want {
+				t.Errorf("ParseResult = %+v, %v; want %+v, ok %v", got, err, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+func TestBranchName(t *testing.T) {
+	tests := []struct {
+		target Target
+		gen    int
+		want   string
+	}{
+		{Target{Type: "source", Repository: "yuanying/hshelf"}, 0, "vuln-responder/src-yuanying-hshelf"},
+		{Target{Type: "source", Repository: "yuanying/hshelf"}, 1, "vuln-responder/src-yuanying-hshelf"},
+		{Target{Type: "image", Image: "index.docker.io/longhornio/longhorn-engine"}, 2, "vuln-responder/img-index-docker-io-longhornio-longhorn-engine-2"},
+		{Target{Type: "image", Image: "registry.example:5000/x/y"}, 3, "vuln-responder/img-registry-example-5000-x-y-3"},
+	}
+	for _, tc := range tests {
+		if got := BranchName(tc.target, tc.gen); got != tc.want {
+			t.Errorf("BranchName(%v, %d) = %q, want %q", tc.target, tc.gen, got, tc.want)
+		}
 	}
 }
 
@@ -377,6 +370,7 @@ func TestPayloadShape(t *testing.T) {
 			finding("ghcr.io/yuanying/tumblr-like", "CVE-2", "json", "sha256:bb"),
 			finding(hshelfImage, "CVE-1", "json", "sha256:aa"),
 		},
+		Branch: "vuln-responder/src-yuanying-hshelf",
 	}
 	text, data := Build(w, "vex-only", "https://grafana.example/d/vuln")
 	b, err := json.Marshal(data)
@@ -388,12 +382,13 @@ func TestPayloadShape(t *testing.T) {
 		`"findings":[` +
 		`{"vulnerabilityID":"CVE-1","severity":"CRITICAL","package":"json","installedVersion":"1.0","fixedVersion":"1.1","stage":"unfixed","vexState":"none","image":"ghcr.io/yuanying/hshelf","tag":"v1","digest":"sha256:aa","trigger":"triage","workloads":[{"namespace":"ns","kind":"ReplicaSet","name":"app-1","container":"app"}]},` +
 		`{"vulnerabilityID":"CVE-2","severity":"CRITICAL","package":"json","installedVersion":"1.0","fixedVersion":"1.1","stage":"unfixed","vexState":"none","image":"ghcr.io/yuanying/tumblr-like","tag":"v1","digest":"sha256:bb","trigger":"triage","workloads":[{"namespace":"ns","kind":"ReplicaSet","name":"app-1","container":"app"}]}` +
-		`],"dashboard":"https://grafana.example/d/vuln","vexFile":"security/vex/ghcr.io/yuanying/hshelf.openvex.json"}`
+		`],"dashboard":"https://grafana.example/d/vuln","vexFile":"security/vex/ghcr.io/yuanying/hshelf.openvex.json","branch":"vuln-responder/src-yuanying-hshelf"}`
 	if string(b) != want {
 		t.Errorf("payload:\n got %s\nwant %s", b, want)
 	}
 
-	for _, s := range []string{"yuanying/hshelf", "vex-only", "CVE-1", "CVE-2", "ghcr.io/yuanying/tumblr-like:v1", "json 1.0 → 1.1", "ns/ReplicaSet/app-1", "https://grafana.example/d/vuln", "PR"} {
+	for _, s := range []string{"yuanying/hshelf", "vex-only", "CVE-1", "CVE-2", "ghcr.io/yuanying/tumblr-like:v1", "json 1.0 → 1.1", "ns/ReplicaSet/app-1", "https://grafana.example/d/vuln", "PR",
+		"branch: vuln-responder/src-yuanying-hshelf", ResultHeader + "\noutcome: pr | renovate-kicked | waiting | not-needed | failed"} {
 		if !strings.Contains(text, s) {
 			t.Errorf("text lacks %q:\n%s", s, text)
 		}
@@ -405,80 +400,6 @@ func TestPayloadShape(t *testing.T) {
 		if !strings.Contains(string(b), s) {
 			t.Errorf("payload lacks %s: %s", s, b)
 		}
-	}
-}
-
-func TestFindingKey(t *testing.T) {
-	f := finding(hshelfImage, "CVE-1", "json", "sha256:aa")
-	moved := f
-	moved.Digest, moved.Tag = "sha256:bb", "v2"
-	undigested := f
-	undigested.Digest = ""
-	tests := []struct {
-		f    Finding
-		want string
-	}{
-		// Triage remembers the digest, so a version the annotation does
-		// not reach is asked about again (ADR 0009).
-		{f, hshelfImage + "|CVE-1|json|sha256:aa"},
-		{moved, hshelfImage + "|CVE-1|json|sha256:bb"},
-		{undigested, hshelfImage + "|CVE-1|json"},
-		// A bump's key carries the stage and neither the tag nor the digest
-		// (ADR 0011).
-		{bumped(f, "fixed-in-release", "v1.0.1", "sha256:bb"), hshelfImage + "|CVE-1|json|fixed-in-release"},
-		{bumped(moved, "fixed-in-release", "v1.0.2", "sha256:cc"), hshelfImage + "|CVE-1|json|fixed-in-release"},
-		{bumped(f, "fixed-upstream", "v1.0.1", "sha256:bb"), hshelfImage + "|CVE-1|json|fixed-upstream"},
-	}
-	for _, tc := range tests {
-		if got := tc.f.Key(); got != tc.want {
-			t.Errorf("Key(%s %s) = %q, want %q", tc.f.Trigger, tc.f.Stage, got, tc.want)
-		}
-	}
-}
-
-// A finding asked about as new is asked about once more when its stage
-// reaches a fixed version, and only once (ADR 0011).
-func TestStepBumpAfterTriage(t *testing.T) {
-	ctx := context.Background()
-	f := newFake()
-	r := newRequester(f)
-	recs := map[string]state.Request{}
-	const key = "source:yuanying/hshelf"
-	cve1 := finding(hshelfImage, "CVE-1", "json", "sha256:aa")
-
-	r.Step(ctx, t0, []Wanted{hshelfWanted(cve1)}, recs)
-	f.finish("task-1", "completed", "直す PR を出した: https://github.com/yuanying/hshelf/pull/12")
-	r.Step(ctx, t0.Add(time.Minute), nil, recs)
-
-	released := []Wanted{hshelfWanted(bumped(cve1, "fixed-in-release", "v1.0.1", "sha256:bb"))}
-	r.Step(ctx, t0.Add(2*time.Minute), released, recs)
-	if len(f.sent) != 2 {
-		t.Fatalf("the release was not asked about: sent %d", len(f.sent))
-	}
-	if f.sent[1].ContextID != "ctx-1" {
-		t.Errorf("contextId = %q, want the target's own", f.sent[1].ContextID)
-	}
-	if p := f.lastData(t); p.Findings[0].Trigger != TriggerBump || p.Findings[0].FixedInTag != "v1.0.1" {
-		t.Errorf("findings = %+v", p.Findings)
-	}
-	f.finish("task-2", "completed", "版上げの PR: https://github.com/yuanying/fleet-infra/pull/250")
-	r.Step(ctx, t0.Add(3*time.Minute), released, recs)
-	rec := recs[key]
-	if rec.PR != "https://github.com/yuanying/fleet-infra/pull/250" ||
-		!slices.Equal(rec.Asked, []string{hshelfImage + "|CVE-1|json|fixed-in-release", hshelfImage + "|CVE-1|json|sha256:aa"}) {
-		t.Errorf("record = %+v", rec)
-	}
-
-	// A newer release of the same finding is not asked about again, nor is
-	// a new version of the running image (ADR 0011).
-	moved := cve1
-	moved.Tag, moved.Digest = "v2", "sha256:dd"
-	newer := []Wanted{hshelfWanted(bumped(moved, "fixed-in-release", "v1.0.2", "sha256:cc"))}
-	for i := range 3 {
-		r.Step(ctx, t0.Add(time.Duration(4+i)*time.Minute), newer, recs)
-	}
-	if len(f.sent) != 2 {
-		t.Errorf("asked again for the same stage: sent %d", len(f.sent))
 	}
 }
 
@@ -506,7 +427,7 @@ func TestBuildBump(t *testing.T) {
 	for _, s := range []string{
 		"直った版", "版を、その版に上げる PR", "v1.13.1", "sha256:11", "段階 fixed-upstream", "注釈 upstream",
 		"https://github.com/yuanying/fleet-infra/pull/245", "それで足りるなら新しい PR は出さず",
-		"新しく見つかった", "CVE-10",
+		"まだ解決していない", "CVE-10",
 	} {
 		if !strings.Contains(text, s) {
 			t.Errorf("text lacks %q:\n%s", s, text)
@@ -515,7 +436,7 @@ func TestBuildBump(t *testing.T) {
 
 	// Only bumps: no section about new findings.
 	text, _ = Build(longhornWanted(bumped(old, "fixed-upstream", "v1.13.1", "sha256:11")), "fix", "")
-	if strings.Contains(text, "新しく見つかった") || strings.Contains(text, "Renovate") {
+	if strings.Contains(text, "まだ解決していない") || strings.Contains(text, "Renovate") {
 		t.Errorf("text of a bump alone:\n%s", text)
 	}
 }

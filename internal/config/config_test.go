@@ -44,8 +44,13 @@ func TestDefaults(t *testing.T) {
 	if c.ResponderURL != "" || c.ResponderTokenFile != "/var/run/secrets/a2a/token" || c.ResponderMode != "vex-only" {
 		t.Errorf("responder: %q %q %q", c.ResponderURL, c.ResponderTokenFile, c.ResponderMode)
 	}
-	if c.ResponderNewWithin != 7*24*time.Hour || c.ResponderTaskTimeout != 3*time.Hour || c.ResponderPollInterval != time.Minute {
-		t.Errorf("responder times: %v %v %v", c.ResponderNewWithin, c.ResponderTaskTimeout, c.ResponderPollInterval)
+	if c.ResponderTaskTimeout != 3*time.Hour || c.ResponderPollInterval != time.Minute {
+		t.Errorf("responder times: %v %v", c.ResponderTaskTimeout, c.ResponderPollInterval)
+	}
+	// Critical findings are followed until resolved, asked again after 7
+	// days, and retried at least once a day (ADR 0017).
+	if len(c.ResponderSeverities) != 1 || !c.ResponderSeverities["CRITICAL"] || c.ResponderReviewInterval != 7*24*time.Hour || c.ResponderMaxBackoff != 24*time.Hour {
+		t.Errorf("responder convergence: %v %v %v", c.ResponderSeverities, c.ResponderReviewInterval, c.ResponderMaxBackoff)
 	}
 }
 
@@ -55,7 +60,10 @@ func TestResponderFlags(t *testing.T) {
 		"--responder-url=http://vuln-responder.fraction-agents:8080/",
 		"--responder-token-file=/tmp/token",
 		"--responder-mode=fix",
+		// Of no effect since ADR 0017, but still accepted, so that a
+		// Deployment passing it starts.
 		"--responder-new-within=72h",
+		"--responder-severities=critical,high",
 		"--responder-task-timeout=1h",
 		"--responder-poll-interval=30s",
 	}, env(nil))
@@ -65,7 +73,7 @@ func TestResponderFlags(t *testing.T) {
 	if c.ResponderURL != "http://vuln-responder.fraction-agents:8080/" || c.ResponderTokenFile != "/tmp/token" || c.ResponderMode != "fix" {
 		t.Errorf("got %+v", c)
 	}
-	if c.ResponderNewWithin != 72*time.Hour || c.ResponderTaskTimeout != time.Hour || c.ResponderPollInterval != 30*time.Second {
+	if !c.ResponderSeverities["HIGH"] || c.ResponderTaskTimeout != time.Hour || c.ResponderPollInterval != 30*time.Second {
 		t.Errorf("got %+v", c)
 	}
 }
@@ -124,7 +132,9 @@ func TestInvalid(t *testing.T) {
 		"zero scan timeout":  {"--namespace=x", "--scan-timeout=0s"},
 		"bad responder mode": {"--namespace=x", "--responder-mode=merge"},
 		"bad responder url":  {"--namespace=x", "--responder-url=vuln-responder:8080"},
-		"zero new-within":    {"--namespace=x", "--responder-new-within=0s"},
+		"zero review":        {"--namespace=x", "--responder-review-interval=0s"},
+		"zero max backoff":   {"--namespace=x", "--responder-max-backoff=0s"},
+		"bad resp severity":  {"--namespace=x", "--responder-severities=urgent"},
 		"zero task timeout":  {"--namespace=x", "--responder-task-timeout=0s"},
 		"zero poll interval": {"--namespace=x", "--responder-poll-interval=0s"},
 	}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/yuanying/vuln-tracker/internal/digest"
@@ -82,6 +83,10 @@ type fakeRepos struct {
 	// heads overrides a repository's head, so its files are read again.
 	heads    map[string]string
 	archived map[string]bool
+	// branches are the pull requests of a branch, by "<repo> <branch>";
+	// branchErr fails every read of them.
+	branches  map[string][]github.PullRequest
+	branchErr error
 }
 
 func (f *fakeRepos) count(call string) {
@@ -143,6 +148,17 @@ func (f *fakeRepos) PullRequest(_ context.Context, repo string, n int) (github.P
 	return pr, nil
 }
 
+func (f *fakeRepos) BranchPullRequests(_ context.Context, repo, branch string) ([]github.PullRequest, error) {
+	f.count("branch " + repo + " " + branch)
+	f.count("branch")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.branchErr != nil {
+		return nil, f.branchErr
+	}
+	return f.branches[repo+" "+branch], nil
+}
+
 func (f *fakeRepos) PullRequestFiles(_ context.Context, repo string, n int) ([]string, error) {
 	f.count("files " + prURL(repo, n))
 	return f.prFiles[prURL(repo, n)], nil
@@ -152,6 +168,8 @@ type memStore struct {
 	mu    sync.Mutex
 	saved *state.State
 	saves int
+	// failing fails every save.
+	failing bool
 }
 
 func (m *memStore) Load(context.Context) (*state.State, error) {
@@ -165,6 +183,9 @@ func (m *memStore) Load(context.Context) (*state.State, error) {
 func (m *memStore) Save(_ context.Context, s *state.State) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failing {
+		return errors.New("etcdserver: request timed out")
+	}
 	b, _ := state.Encode(s)
 	m.saved, _ = state.Decode(b)
 	m.saves++
@@ -237,6 +258,11 @@ func TestTrackerPass(t *testing.T) {
 	if !ok || len(snap.Findings) != 1 || snap.Findings[0].Stage != stage.Pending {
 		t.Fatalf("first evaluation: %+v", snap)
 	}
+	// Turns are not decided on what has not been read: the alert on a
+	// stalled reconcile must see it stalled (ADR 0017).
+	if got := testutil.ToFloat64(tr.Metrics.Reconciled); got != 0 {
+		t.Errorf("reconciled at %v before anything was read", got)
+	}
 
 	tr.SyncOnce(ctx)
 	if !tr.ScanOnce(ctx) {
@@ -253,6 +279,12 @@ func TestTrackerPass(t *testing.T) {
 	f := snap.Findings[0]
 	if f.Stage != stage.FixedInMain || f.VexState() != "in-progress" || !f.VexExpired {
 		t.Errorf("finding after the scan: %+v", f)
+	}
+	if f.Turn.Who != WhoAutomation {
+		t.Errorf("turn after the scan: %+v", f.Turn)
+	}
+	if r, s := testutil.ToFloat64(tr.Metrics.Reconciled), testutil.ToFloat64(tr.Metrics.ScanSucceeded); r != float64(clock.Unix()) || s != float64(clock.Unix()) {
+		t.Errorf("reconciled at %v, scanned at %v; want %v", r, s, clock.Unix())
 	}
 	if store.saves == 0 {
 		t.Error("the state was never saved")

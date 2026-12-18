@@ -186,3 +186,15 @@ func TestSlack(t *testing.T) {
 		t.Error("a 403 should be an error")
 	}
 }
+
+// The digest says whose move every followed finding waits for, and why
+// (ADR 0017).
+func TestRenderTurns(t *testing.T) {
+	r := Build(nil, state.Digest{})
+	r.Turns = []Turn{{Image: "index.docker.io/longhornio/longhorn-engine", VulnerabilityID: "SUSE-SU-2026:4619-1", Package: "libexpat1", Who: "user", Reason: "PR のレビュー待ち: https://github.com/yuanying/fleet-infra/pull/494"}}
+	text := Render(r, Options{})
+	want := "*誰の番か*（1 件）\n• `index.docker.io/longhornio/longhorn-engine` SUSE-SU-2026:4619-1（libexpat1）— *user*: PR のレビュー待ち: https://github.com/yuanying/fleet-infra/pull/494\n"
+	if !strings.Contains(text, want) {
+		t.Errorf("rendered digest lacks %q:\n%s", want, text)
+	}
+}

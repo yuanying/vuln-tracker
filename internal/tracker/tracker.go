@@ -85,9 +85,13 @@ type Config struct {
 	// run, and how long the scan loop waits when nothing is due. Zero is a
 	// minute.
 	LoopInterval time.Duration
-	// ResponderNewWithin is how recently a finding must have been first
-	// seen to be asked about (ADR 0009).
-	ResponderNewWithin time.Duration
+	// ResponderSeverities are the severities whose findings are followed
+	// to the end and asked about (ADR 0017). Empty is CRITICAL.
+	ResponderSeverities map[string]bool
+	// ResponderReviewInterval is how long an answer stands before the
+	// target is asked again when nothing changed. Zero is
+	// DefaultReviewInterval.
+	ResponderReviewInterval time.Duration
 	// ResponderPollInterval is how often a request is sent or its task
 	// looked at. Zero is LoopInterval.
 	ResponderPollInterval time.Duration
@@ -141,9 +145,16 @@ type Tracker struct {
 	snapshot    Snapshot
 	hasSnapshot bool
 	state       *state.State
-	stateDirty  bool
-	lastSave    time.Time
-	digestNext  time.Time
+	// stateEdits counts the changes made to state, and stateSaved the
+	// count the last save held; they differ while state is not saved.
+	stateEdits uint64
+	stateSaved uint64
+	// saving is held from reading state for a save until the save is
+	// done, so an older copy is never written after a newer one (ADR
+	// 0017). It is a channel so that tests can see a save waiting on it.
+	saving     chan struct{}
+	lastSave   time.Time
+	digestNext time.Time
 }
 
 func (t *Tracker) now() time.Time {
@@ -255,42 +266,80 @@ func (t *Tracker) EvaluateOnce(ctx context.Context) {
 		}
 		t.snapshot.CoverageGaps = CoverageGaps(t.snapshot.Images, t.writable, archived)
 	}
+	// Whose turn every followed finding waits for (ADR 0017): decided
+	// afresh once the repositories and registries have been read.
+	reconciled := t.snapshot.Synced
+	if reconciled {
+		conv := t.convergeLocked(t.snapshot, t.state.Requests, now)
+		for i := range t.snapshot.Findings {
+			t.snapshot.Findings[i].Turn = conv.Turns[i]
+		}
+		followTurns(t.state, &t.snapshot, now)
+	} else {
+		keepTurns(t.state, &t.snapshot, t.severities())
+	}
 	t.hasSnapshot = true
-	t.stateDirty = true
+	t.stateEdits++
 	save := t.lastSave.IsZero() || now.Sub(t.lastSave) >= stateSaveInterval
 	t.mu.Unlock()
+	if reconciled && t.Metrics != nil {
+		t.Metrics.Reconciled.Set(float64(now.Unix()))
+	}
 
 	if save {
-		t.saveState(ctx)
+		_ = t.saveState(ctx) // logged; retried with the next save
 	}
 }
 
-func (t *Tracker) saveState(ctx context.Context) {
+// saveState saves the state if it changed since the last save.
+func (t *Tracker) saveState(ctx context.Context) error {
+	unlock := t.lockSaving()
+	defer unlock()
+	return t.saveStateLocked(ctx)
+}
+
+// lockSaving takes the save lock; the returned func gives it back.
+func (t *Tracker) lockSaving() func() {
 	t.mu.Lock()
-	if !t.stateDirty {
+	if t.saving == nil {
+		t.saving = make(chan struct{}, 1)
+	}
+	saving := t.saving
+	t.mu.Unlock()
+	saving <- struct{}{}
+	return func() { <-saving }
+}
+
+// saveStateLocked is saveState with the save lock held.
+func (t *Tracker) saveStateLocked(ctx context.Context) error {
+	t.mu.Lock()
+	edits := t.stateEdits
+	if edits == t.stateSaved {
 		t.mu.Unlock()
-		return
+		return nil
 	}
 	b, err := state.Encode(t.state)
 	t.mu.Unlock()
 	if err != nil {
 		t.Log.Error(err, "encoding the state")
-		return
+		return err
 	}
 	// Save a copy, so the evaluation can go on while it is written.
 	snap, err := state.Decode(b)
 	if err != nil {
 		t.Log.Error(err, "copying the state")
-		return
+		return err
 	}
 	if err := t.Store.Save(ctx, snap); err != nil {
 		t.Log.Error(err, "saving the state")
-		return
+		return err
 	}
 	t.mu.Lock()
-	t.stateDirty = false
+	// What changed while it was written is still to be saved.
+	t.stateSaved = edits
 	t.lastSave = t.now()
 	t.mu.Unlock()
+	return nil
 }
 
 // SyncOnce reads the repositories when their interval has passed, and
@@ -684,6 +733,9 @@ func (t *Tracker) ScanOnce(ctx context.Context) bool {
 		t.Metrics.Scans.WithLabelValues(result).Inc()
 		t.Metrics.ScanDuration.Observe(time.Since(start).Seconds())
 	}
+	if t.Metrics != nil && err == nil {
+		t.Metrics.ScanSucceeded.Set(float64(t.now().Unix()))
+	}
 	_, d, _ := strings.Cut(ref, "@")
 	t.mu.Lock()
 	t.scans[d] = ScanResult{At: t.now(), Set: set, Err: err}
@@ -741,6 +793,12 @@ func (t *Tracker) DigestOnce(ctx context.Context) {
 	}
 	report := digest.Build(t.digestItems(t.snapshot), t.state.Digest)
 	report.Requests = digestRequests(t.state.Requests, t.state.Digest.SentAt)
+	for _, ft := range t.snapshot.Turns {
+		if ft.Who == WhoNone {
+			continue
+		}
+		report.Turns = append(report.Turns, digest.Turn{Image: ft.Image, VulnerabilityID: ft.VulnerabilityID, Package: ft.Package, Who: ft.Who, Reason: ft.Reason})
+	}
 	t.mu.Unlock()
 
 	text := digest.Render(report, digest.Options{DashboardURL: t.DashboardURL, VEXBaseURL: t.VEXBaseURL, Responder: t.Responder != nil})
@@ -754,12 +812,12 @@ func (t *Tracker) DigestOnce(ctx context.Context) {
 	t.Log.Info("sent the weekly digest", "new", len(report.New), "advanced", len(report.Advanced), "expired", len(report.Expired))
 	t.mu.Lock()
 	t.state.Digest = state.Digest{SentAt: now.Unix(), Findings: report.Snapshot()}
-	t.stateDirty = true
+	t.stateEdits++
 	t.mu.Unlock()
 	if t.Metrics != nil {
 		t.Metrics.DigestSent.Set(float64(now.Unix()))
 	}
-	t.saveState(ctx)
+	_ = t.saveState(ctx) // logged; retried with the next save
 }
 
 // NeedLeaderElection keeps the tracker to the leader when leader election is
@@ -809,7 +867,7 @@ func (t *Tracker) Start(ctx context.Context) error {
 	<-ctx.Done()
 	wg.Wait()
 	// One last write, so a restart loses as little as possible.
-	t.saveState(context.WithoutCancel(ctx))
+	_ = t.saveState(context.WithoutCancel(ctx)) // logged; retried with the next save
 	return nil
 }
 

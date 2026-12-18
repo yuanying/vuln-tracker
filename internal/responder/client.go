@@ -18,6 +18,10 @@ import (
 
 // Message is one request to send.
 type Message struct {
+	// MessageID is the A2A messageId; empty is a random one. The
+	// requester sends the attempt's ID, so that a message sent twice can
+	// be told for the same (ADR 0017).
+	MessageID string
 	// ContextID continues a context vuln-responder numbered; empty starts a
 	// new one.
 	ContextID string
@@ -52,6 +56,16 @@ type RPCError struct {
 func (e *RPCError) Error() string {
 	return fmt.Sprintf("A2A error %d: %s", e.Code, e.Message)
 }
+
+// UncertainError is a failure after which the request may have reached
+// vuln-responder all the same: the connection broke, the time ran out, a
+// gateway gave up, or the answer could not be read. Any other error means it
+// was not taken: an A2A error, or a status such as 503 (ADR 0017).
+type UncertainError struct{ Err error }
+
+func (e *UncertainError) Error() string { return e.Err.Error() + " (may have been delivered)" }
+
+func (e *UncertainError) Unwrap() error { return e.Err }
 
 // Client speaks A2A 1.0 JSON-RPC over HTTP: SendMessage and GetTask, which is
 // all the requester needs (ADR 0009).
@@ -131,8 +145,12 @@ func messageID() string {
 // it.
 func (c *Client) Send(ctx context.Context, m Message) (Task, error) {
 	text := m.Text
+	id := m.MessageID
+	if id == "" {
+		id = messageID()
+	}
 	msg := wireMessage{
-		MessageID: messageID(),
+		MessageID: id,
 		Role:      "ROLE_USER",
 		ContextID: m.ContextID,
 		Parts:     []wirePart{{Text: &text, MediaType: "text/plain"}},
@@ -193,28 +211,33 @@ func (c *Client) call(ctx context.Context, method string, params, result any) er
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return fmt.Errorf("%s: %w", method, err)
+		return &UncertainError{fmt.Errorf("%s: %w", method, err)}
 	}
 	defer resp.Body.Close()
 	raw, err = io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return fmt.Errorf("%s: reading the response: %w", method, err)
+		return &UncertainError{fmt.Errorf("%s: reading the response: %w", method, err)}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s: %s: %s", method, resp.Status, strings.TrimSpace(string(raw[:min(len(raw), 256)])))
+		err := fmt.Errorf("%s: %s: %s", method, resp.Status, strings.TrimSpace(string(raw[:min(len(raw), 256)])))
+		if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
+			// A proxy lost the answer, not the request.
+			return &UncertainError{err}
+		}
+		return err
 	}
 	var envelope struct {
 		Result json.RawMessage `json:"result"`
 		Error  *RPCError       `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
-		return fmt.Errorf("%s: decoding the response: %w", method, err)
+		return &UncertainError{fmt.Errorf("%s: decoding the response: %w", method, err)}
 	}
 	if envelope.Error != nil {
 		return envelope.Error
 	}
 	if err := json.Unmarshal(envelope.Result, result); err != nil {
-		return fmt.Errorf("%s: decoding the result: %w", method, err)
+		return &UncertainError{fmt.Errorf("%s: decoding the result: %w", method, err)}
 	}
 	return nil
 }

@@ -33,6 +33,12 @@ var (
 	renovateDesc = prometheus.NewDesc("vuln_tracker_image_renovate_pr_info",
 		"An open Renovate pull request that names an image running in production.",
 		[]string{"image", "url"}, nil)
+	turnDesc = prometheus.NewDesc("vuln_tracker_finding_turn",
+		"Whose move a followed finding that is not resolved waits for (responder, user, upstream, automation or unknown), by image, vulnerability and package. Always 1.",
+		[]string{"image", "vulnerability_id", "package", "who"}, nil)
+	turnSinceDesc = prometheus.NewDesc("vuln_tracker_finding_turn_since_timestamp_seconds",
+		"When the turn of a followed finding that is not resolved last changed hands (unix seconds).",
+		[]string{"image", "vulnerability_id", "package", "who"}, nil)
 	coverageGapDesc = prometheus.NewDesc("vuln_tracker_responder_coverage_gap",
 		"A source repository of a self-built image running in production that vuln-responder cannot fix: missing from its github-writer.json (not-writable) or archived on GitHub (archived).",
 		[]string{"source_repository", "reason"}, nil)
@@ -57,6 +63,11 @@ func (c *Collector) Describe(chan<- *prometheus.Desc) {}
 func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	if c.Requests != nil {
 		for _, r := range c.Requests() {
+			if r.Target == "" {
+				// Only the branch search or its backoff so far: no
+				// request went out.
+				continue
+			}
 			ch <- prometheus.MustNewConstMetric(requestDesc, prometheus.GaugeValue, float64(r.UpdatedAt),
 				r.Target, r.TargetType, r.State, r.PR)
 		}
@@ -110,6 +121,13 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 				name, img.Ref.Digest, string(cv.Kind), cv.Tag, cv.Digest, cv.Revision, string(cv.Result))
 		}
 	}
+	for _, t := range snap.Turns {
+		if t.Who == WhoNone {
+			continue
+		}
+		ch <- prometheus.MustNewConstMetric(turnDesc, prometheus.GaugeValue, 1, t.Image, t.VulnerabilityID, t.Package, t.Who)
+		ch <- prometheus.MustNewConstMetric(turnSinceDesc, prometheus.GaugeValue, float64(t.Since.Unix()), t.Image, t.VulnerabilityID, t.Package, t.Who)
+	}
 	for _, g := range snap.CoverageGaps {
 		ch <- prometheus.MustNewConstMetric(coverageGapDesc, prometheus.GaugeValue, 1, g.SourceRepository, g.Reason)
 	}
@@ -135,6 +153,10 @@ type Metrics struct {
 	SyncTimestamp *prometheus.GaugeVec
 	SyncErrors    *prometheus.CounterVec
 	DigestSent    prometheus.Gauge
+	// Reconciled is when every followed finding's turn was last decided,
+	// and ScanSucceeded when a scan last succeeded (ADR 0017).
+	Reconciled    prometheus.Gauge
+	ScanSucceeded prometheus.Gauge
 }
 
 // NewMetrics creates the operational metrics and registers them.
@@ -161,7 +183,15 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "vuln_tracker_digest_sent_timestamp_seconds",
 			Help: "When the weekly digest was last sent (unix seconds).",
 		}),
+		Reconciled: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "vuln_tracker_reconcile_timestamp_seconds",
+			Help: "When the turn of every followed finding was last decided (unix seconds).",
+		}),
+		ScanSucceeded: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "vuln_tracker_scan_success_timestamp_seconds",
+			Help: "When a scan of a candidate version last succeeded (unix seconds).",
+		}),
 	}
-	reg.MustRegister(m.Scans, m.ScanDuration, m.SyncTimestamp, m.SyncErrors, m.DigestSent)
+	reg.MustRegister(m.Scans, m.ScanDuration, m.SyncTimestamp, m.SyncErrors, m.DigestSent, m.Reconciled, m.ScanSucceeded)
 	return m
 }

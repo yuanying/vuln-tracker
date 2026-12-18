@@ -190,9 +190,10 @@ func newTracker(mgr manager.Manager, cfg config.Config, gh *github.Client) *trac
 			GitInterval:      cfg.GitInterval,
 			ScanInterval:     cfg.ScanInterval,
 
-			ResponderNewWithin:    cfg.ResponderNewWithin,
-			ResponderPollInterval: cfg.ResponderPollInterval,
-			ResponderWriterConfig: cfg.ResponderWriterConfig,
+			ResponderSeverities:     cfg.ResponderSeverities,
+			ResponderReviewInterval: cfg.ResponderReviewInterval,
+			ResponderPollInterval:   cfg.ResponderPollInterval,
+			ResponderWriterConfig:   cfg.ResponderWriterConfig,
 		},
 	}
 }
@@ -208,6 +209,7 @@ func newResponder(cfg config.Config, log logr.Logger) *responder.Requester {
 		Mode:         cfg.ResponderMode,
 		DashboardURL: cfg.DashboardURL,
 		TaskTimeout:  cfg.ResponderTaskTimeout,
+		MaxBackoff:   cfg.ResponderMaxBackoff,
 		Log:          log,
 	}
 }

@@ -51,6 +51,15 @@ type Request struct {
 	Summary string
 }
 
+// Turn is whose move a followed finding waits for (ADR 0017).
+type Turn struct {
+	Image           string
+	VulnerabilityID string
+	Package         string
+	Who             string
+	Reason          string
+}
+
 // Report is one digest.
 type Report struct {
 	New      []Item
@@ -64,6 +73,9 @@ type Report struct {
 	// Requests are the requests to vuln-responder that changed since the
 	// last digest. The caller fills them in.
 	Requests []Request
+	// Turns are the followed findings that are not resolved, with whose
+	// move they wait for. The caller fills them in.
+	Turns []Turn
 
 	items []Item
 }
@@ -203,6 +215,17 @@ func Render(r Report, o Options) string {
 		}
 		return s
 	})
+
+	if len(r.Turns) > 0 {
+		fmt.Fprintf(&b, "\n*誰の番か*（%d 件）\n", len(r.Turns))
+		for i, t := range r.Turns {
+			if i == o.MaxItems {
+				fmt.Fprintf(&b, "…and %d more\n", len(r.Turns)-o.MaxItems)
+				break
+			}
+			fmt.Fprintf(&b, "• `%s` %s（%s）— *%s*: %s\n", t.Image, t.VulnerabilityID, t.Package, t.Who, oneLine(t.Reason))
+		}
+	}
 
 	if o.Responder {
 		fmt.Fprintf(&b, "\n*vuln-responder への依頼*（%d 件）\n", len(r.Requests))

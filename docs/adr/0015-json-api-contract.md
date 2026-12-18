@@ -1,7 +1,7 @@
 # 0015. JSON の API の契約: `GET /api/findings`
 
 - Date: 2026-10-29
-- Status: Accepted
+- Status: Accepted（2026-12-17 にキー `turn` を足した。ADR 0017）
 
 ## Context
 
@@ -76,6 +76,9 @@ API はリーダー選出の有無にかかわらずすべてのレプリカで�
 | `vex.pullRequests` | PR の配列 | VEX だけを変える、結び付いた PR（ADR 0014。追加のキー） |
 | `workloads` | 配列 | 動いている場所。要素は `namespace`・`kind`・`name`・`container` |
 | `firstSeenAt` | 時刻か `null` | その脆弱性をそのイメージで初めて見た時刻。導入時からあったもの（メトリクスの値が 0）は `null` |
+| `turn.who` | 文字列 | 誰の番か（ADR 0017、契約 H）: `responder`・`user`・`upstream`・`automation`・`unknown`・`none`。`--responder-severities` の外の重大度と、解決した発見は `none` |
+| `turn.reason` | 文字列 | その理由（人が読む 1 行。`none` で追っていない重大度なら `""`） |
+| `turn.since` | 時刻か `null` | その番になった時刻。`none` で追っていない重大度なら `null` |
 
 PR（`pullRequests` の要素）:
 

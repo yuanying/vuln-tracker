@@ -10,7 +10,8 @@
 - fleet-infra の `security/vex/` の OpenVEX の注釈を、Trivy と同じ規則で当てる
 - 段階と注釈を Prometheus のメトリクスとして出し、週次のダイジェストを Slack に送る
 - 発見ごとに、ソース側とマニフェスト側の 2 軸の状態を決め、結び付いた PR と一緒に JSON の API（`GET /api/findings`）で出す
-- 有効にすれば、注釈も対応もない新しい修正版ありの Critical を、fraction-agents の vuln-responder に A2A で依頼する。`fix` の mode では、直った版が出た Critical の版上げも頼む
+- Critical の発見ごとに「誰の番か」（vuln-responder・人・上流・自動化・不明）を決め、メトリクス・API・ダイジェストに出す
+- 有効にすれば、vuln-responder の番の Critical を、fraction-agents の vuln-responder に A2A で依頼する。解決するまで、状況が変わるたび・7 日ごとに頼み直す。`fix` の mode では、直った版が出た Critical の版上げも頼む
 
 読むだけで、書くのは自分の状態の ConfigMap 1 つと Slack、それに有効にしたときの vuln-responder への依頼だけである。設計の判断は [docs/adr/](docs/adr/) にある。
 
@@ -65,7 +66,7 @@ PR は「直すつもり」の印で、直ったかどうかはスキャンで�
 
 ## JSON の API
 
-`--api-bind-address`（既定 `:8082`、ポート名 `api`）で `GET /api/findings` を出す。`--detail-severities` の重大度の発見を、段階・2 軸・結び付いた PR・注釈・動いている場所と一緒に返す。起動の直後、リポジトリとレジストリを 1 回読み終えるまでは 503 を返す。認証は持たず、gated の Ingress の内側に置く前提である。本文の形は [ADR 0015](docs/adr/0015-json-api-contract.md) が契約で、呼び出し側は未知のキーを無視する。
+`--api-bind-address`（既定 `:8082`、ポート名 `api`）で `GET /api/findings` を出す。`--detail-severities` の重大度の発見を、段階・2 軸・結び付いた PR・注釈・動いている場所・誰の番か（`turn`）と一緒に返す。起動の直後、リポジトリとレジストリを 1 回読み終えるまでは 503 を返す。認証は持たず、gated の Ingress の内側に置く前提である。本文の形は [ADR 0015](docs/adr/0015-json-api-contract.md) が契約で、呼び出し側は未知のキーを無視する。
 
 ## メトリクス
 
@@ -85,6 +86,10 @@ PR は「直すつもり」の印で、直ったかどうかはスキャンで�
 | `vuln_tracker_sync_errors_total` | `target`（上に `vex` を加える） | 読めなかった回数 |
 | `vuln_tracker_digest_sent_timestamp_seconds` | | 最後にダイジェストを送れた時刻 |
 | `vuln_tracker_responder_request_info` | `target` `target_type` `state` `pr` | vuln-responder への依頼の状態が最後に変わった時刻。target ごとに 1 系列 |
+| `vuln_tracker_finding_turn` | `image` `vulnerability_id` `package` `who` | 1。`--responder-severities` の解決していない発見ごとに、誰の番か（`responder` `user` `upstream` `automation` `unknown`） |
+| `vuln_tracker_finding_turn_since_timestamp_seconds` | `image` `vulnerability_id` `package` `who` | その番になった時刻 |
+| `vuln_tracker_reconcile_timestamp_seconds` | | 追う発見すべての番を最後に決め終えた時刻 |
+| `vuln_tracker_scan_success_timestamp_seconds` | | 候補のスキャンに最後に成功した時刻 |
 | `vuln_tracker_responder_coverage_gap` | `source_repository` `reason` | 1。vuln-responder が直せない自作のソースのリポジトリ。`--responder-writer-config` を与えたときだけ |
 
 | ラベル | 値 |
@@ -135,7 +140,10 @@ PR は「直すつもり」の印で、直ったかどうかはスキャンで�
 | `--responder-url` | （なし） | vuln-responder の A2A の URL。空なら依頼しない |
 | `--responder-token-file` | `/var/run/secrets/a2a/token` | audience `a2a` の projected token。送るたびに読み直す |
 | `--responder-mode` | `vex-only` | 依頼の `mode`（`vex-only`・`fix`） |
-| `--responder-new-within` | `168h` | 依頼する「新しい」の窓 |
+| `--responder-severities` | `CRITICAL` | 解決まで追い、誰の番かを出し、vuln-responder に頼む重大度 |
+| `--responder-review-interval` | `168h` | 変化が無くても頼み直すまでの時間 |
+| `--responder-max-backoff` | `24h` | 失敗の後に待つ時間の上限 |
+| `--responder-new-within` | （効かない） | v0.5 までの「新しい」の窓。受け付けるが使わない |
 | `--responder-task-timeout` | `3h` | Task を待つ上限 |
 | `--responder-poll-interval` | `1m` | 依頼を送るか Task を見に行く間隔 |
 | `--responder-writer-config` | （なし） | `--fleet-infra` の中の vuln-responder の github-writer.json の path。空なら直せないソースを検査しない |
@@ -166,23 +174,45 @@ PR は「直すつもり」の印で、直ったかどうかはスキャンで�
 
 ## vuln-responder への依頼
 
-`--responder-url` を与えると、Critical の発見を target ごとに vuln-responder へ A2A 1.0 で依頼する。詳細は [ADR 0009](docs/adr/0009-requesting-triage-from-vuln-responder.md) と [ADR 0011](docs/adr/0011-requesting-version-bumps-when-a-stage-advances.md)。
+`--responder-url` を与えると、Critical の発見を target ごとに vuln-responder へ A2A 1.0 で依頼する。一度頼んで終わりにせず、毎回いまの発見と前回の依頼の記録から、頼むかを決め直す（解決するまで収束させる）。詳細は [ADR 0017](docs/adr/0017-converging-requests-until-resolved.md)、依頼の形は [ADR 0009](docs/adr/0009-requesting-triage-from-vuln-responder.md) と [ADR 0011](docs/adr/0011-requesting-version-bumps-when-a-stage-advances.md)。
 
-| きっかけ | 段階 | 注釈・新しさ | mode | 頼むこと |
-|---|---|---|---|---|
-| `triage` | `unfixed`・`unscannable`・`pending`（`vex-only` では `fixed-upstream` も） | 注釈なし・修正版あり・新しい | 両方 | 解析して対応を判断する |
-| `bump` | `fixed-in-release`（自作）・`fixed-upstream`（外） | 問わない | `fix` だけ | 直った版に fleet-infra の版を上げる PR。Renovate の PR があればそれで足りるか判断する |
-| なし | `fixed-in-main`・`in-git` | | | 頼まない |
+### 誰の番か
+
+`--responder-severities`（既定 `CRITICAL`）の発見ごとに、上から最初に当てはまるもので決める。
+
+| 条件 | 誰の番 |
+|---|---|
+| VEX の status が `not_affected`・`fixed`（解決） | `none` |
+| 段階が `pending`、または本番の image が替わって新しい版のスキャンがまだ無い | `unknown` |
+| 段階が `in-git`（apply 待ち） | `user` |
+| 段階が `fixed-in-main`（リリース待ち） | `automation` |
+| target の branch か、発見に結び付いた PR が開いている | `user` |
+| VEX（`upstream`・`in-progress`・`investigating`）の見直す期限の前、または修正版が無い | `upstream` |
+| それ以外 | 前回の依頼と返事による（下の表）。まだ頼んでいなければ `responder` |
+
+| 前回の返事 | 誰の番 | 頼み直すとき |
+|---|---|---|
+| `pr` | `user`（PR が開いている間） | PR がマージ済みか閉じたのに未解決、または PR が 1 日読めない |
+| `renovate-kicked` | `automation`（Renovate の PR 待ち）、PR が出たら `user` | 1 日たっても Renovate の PR が出ない |
+| `waiting` | 返事の `turn` | 状況が変わった（本番の版・修正版・新しい発見）、VEX の見直す期限が過ぎた、7 日たった |
+| `not-needed` | `user` | 同上 |
+| 失敗（送れない・`failed`・`rejected`・time out・返事の塊が無い・`outcome` が分からない） | `responder` | 10 分から倍々、最大 1 日の間隔で、上限なし |
+| 届いたか分からない（接続が切れた・502・504、送る前に保存した試行が再起動後に残っていた） | `responder` | 60 分待ち、branch を読んでから |
+
+### 依頼
 
 | 項目 | 振る舞い |
 |---|---|
 | target | 自作イメージはソースのリポジトリ（例 `yuanying/hshelf`）、それ以外はイメージ（例 `index.docker.io/longhornio/longhorn-engine`） |
+| きっかけ | `fix` の mode で段階が `fixed-in-release`・`fixed-upstream` なら `bump`（版上げ）、それ以外は `triage`（解析して判断） |
 | メッセージ | 人が読む text の part と、`kind` が `vuln-triage/v1` の data の part。`bump` の発見には直った版のタグと digest、どちらにも Renovate の PR の URL を付ける |
+| branch | `vuln-responder/src-<owner>-<repo>` か `vuln-responder/img-<image>`。text と data の `branch` で渡す。頼む直前にその branch の PR を読み、開いていれば頼まない。マージ済みか閉じていれば末尾に `-2`・`-3`… を付けた次の名前にする |
+| 返事 | 返事の末尾の `vuln-triage-result/v1` の塊（`outcome`・`turn`・`pr`・`renovate-branch`・`reason`）を読み、記録する |
 | context | vuln-responder が採番した contextId を target ごとに覚え、次の依頼を同じ context に続ける。知らないと言われたら新しい context で送り直す |
-| 重複 | target ごとに頼んだ発見（イメージ・脆弱性・パッケージに、`triage` は digest、`bump` は段階）を状態の ConfigMap に覚え、頼んでいない発見が増えたときだけ頼む。`triage` は、注釈の当たらない新しい版（digest）に同じ脆弱性が残っていれば頼み直す |
 | 同時に | 1 件まで。Task が終わるまで次を送らない |
-| 失敗 | 10 分から倍にして待ち、5 回目の失敗であきらめる |
-| 返事 | Task の状態と、返事にある PR の URL をメトリクスとダイジェストに出す |
+| 送る前の保存 | 試行（ID・時刻・branch）を状態に保存してから送る。保存できなければ送らない。試行の ID は A2A の messageId に使う |
+| branch の読み | 1 巡回に 6 回まで。使用済みの世代が多ければ、探しかけの世代を記録に残して次の巡回で続ける。読めなければ target ごとに 10 分から倍々（最大 `--responder-max-backoff`）で間をあける |
+| 状態の保存 | 保存は 1 つずつ行い、古い内容が新しい保存を消さない。書き込みの結果が分からなくなったら、次に書く前に必ず ConfigMap を読み直し（読めない間は書かない）、自分の書いた内容なら続け、ほかの誰かの内容なら上書きしない |
 
 有効にするには、Deployment に `--responder-url` を足し、vuln-responder の受け付ける呼び出し元に `system:serviceaccount:vuln-tracker:vuln-tracker` を足す。token の volume は `config/` に入っている。
 

@@ -83,6 +83,10 @@ func (fakeRepos) PullRequest(context.Context, string, int) (github.PullRequest, 
 	return github.PullRequest{}, errors.New("no pull requests here")
 }
 
+func (fakeRepos) BranchPullRequests(context.Context, string, string) ([]github.PullRequest, error) {
+	return nil, nil
+}
+
 func (fakeRepos) PullRequestFiles(context.Context, string, int) ([]string, error) {
 	return nil, nil
 }

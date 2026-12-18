@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"path"
 	"slices"
 	"strconv"
@@ -56,6 +57,9 @@ type Repositories interface {
 	OpenPullRequests(ctx context.Context, repo string) ([]PullRequest, error)
 	// PullRequest reads one pull request, open or not.
 	PullRequest(ctx context.Context, repo string, number int) (PullRequest, error)
+	// BranchPullRequests lists the pull requests, open or not, whose head
+	// is branch in the repository itself.
+	BranchPullRequests(ctx context.Context, repo, branch string) ([]PullRequest, error)
 	// PullRequestFiles lists the paths a pull request changes.
 	PullRequestFiles(ctx context.Context, repo string, number int) ([]string, error)
 	// Archived says whether a repository is archived.
@@ -236,6 +240,22 @@ func (c *Client) PullRequest(ctx context.Context, repo string, number int) (Pull
 		return PullRequest{}, err
 	}
 	return raw.pullRequest(repo), nil
+}
+
+// BranchPullRequests implements Repositories. One page of 100 is read: a
+// branch carries one pull request at a time.
+func (c *Client) BranchPullRequests(ctx context.Context, repo, branch string) ([]PullRequest, error) {
+	owner, _, _ := strings.Cut(repo, "/")
+	q := url.Values{"state": {"all"}, "head": {owner + ":" + branch}, "per_page": {"100"}}
+	var raw []pullJSON
+	if err := c.getJSON(ctx, "/repos/"+repo+"/pulls?"+q.Encode(), &raw); err != nil {
+		return nil, err
+	}
+	prs := make([]PullRequest, 0, len(raw))
+	for _, p := range raw {
+		prs = append(prs, p.pullRequest(repo))
+	}
+	return prs, nil
 }
 
 // PullRequestFiles implements Repositories. One page of 100 is read: enough
